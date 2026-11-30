@@ -81,12 +81,12 @@ failed、interrupted、非用户取消的 cancelled，以及 queued 超过 `thre
 { "environmentId": "…", "threadId": "…", "link": "<原样 link>", "title": "…",
   "kind": "finish", "action": "send", "summary": "一句判定＋证据出处",
   "calls": [{ "tool": "t3_thread_send", "args": { "environmentId": "…", "threadId": "…", "mode": "auto", "message": "【巡检】…" } }],
-  "waitFor": "…", "recheckMinutes": 60, "needsUser": "…", "blocker": "…", "handoff": {}, "handoffResolve": {} }
+  "waitFor": "…", "recheckMinutes": 60, "needsUser": "…", "blocker": "…" }
 ```
 
 - `action` 取 `send`、`interrupt`、`settle`、`rename`、`handoff`、`report`、`none` 之一，是本条的主动作；`calls` 按执行顺序列出全部调用（interrupt 用 `t3_thread_interrupt`，改名用 `t3_thread_update` 带 `action:"rename"`、`title`，settle 用 `t3_thread_organize` 带 `action:"settle"`，换模型用 `t3_thread_configure`）。
 - 消息以 `【巡检】` 开头，用代用户回话的口吻写清依据与要它做的事；点名「不要等我确认」的地方是刻意的，这些线程常把该做的步骤挂起来等人批。
-- `handoff` / `handoffResolve` 见 [待交接队列](handoff.md#待交接队列)；直接 `settle` 必填 `closeout`，见 [结案门槛](handoff.md#结案门槛)。
+- 交接入账时写 `handoff`，销账时写 `handoffResolve`，没有对应动作就省略该字段。字段定义见 [待交接队列](handoff.md#待交接队列)；直接 `settle` 必填 `closeout`，见 [结案门槛](handoff.md#结案门槛)。
 - 写完后用 `node -e "JSON.parse(require('fs').readFileSync('<out>','utf8'))"` 校验能解析。
 
 **完成标准**：每条输入线程都有一项；每个非 `none` 动作有出自快照或本轮补读的证据；在途、有未处理结论、证据不足已区分；持续超时项有进展证据、定向核验或 `blocker`。
