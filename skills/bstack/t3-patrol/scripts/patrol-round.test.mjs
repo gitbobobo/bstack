@@ -109,3 +109,49 @@ test("旧版批处理入口不能绕过结案校验", async () => {
   assert.equal(result.ok, false);
   assert.match(result.error, /结案校验/);
 });
+
+test("维护按快照与台账约束工具、目标和交接，研判自报权限无效", async () => {
+  const { validateMaintenance, recoveryMessage } = await import("./patrol-round.mjs");
+  const s = snap();
+  const env = s.environments[0];
+  env.maintenance = [{ id: "user", needsRename: true, fault: "failed" }];
+  env.patrolExcluded = [{ id: "user" }, { id: "healthy" }];
+  const args = { environmentId: "e1", threadId: "user" };
+  const d = { ...args, action: "send", recoveryEvidence: "最新 run 失败且用户未要求暂停" };
+  const check = (patch) => validateMaintenance(s, [{ ...d, ...patch }], new Set(["e1/managed"]));
+  const send = { tool: "t3_thread_send", args: { ...args, message: recoveryMessage } };
+  check({ calls: [send] });
+  check({ action: "none", calls: [{ tool: "t3_thread_update", args: { ...args, action: "rename", title: "排查 同步" } }] });
+  for (const patch of [
+    { calls: [{ ...send, args: { ...args, message: "合并 PR" } }] },
+    { recoveryEvidence: "", calls: [send] }, { action: "settle" }, { handoff: {} }, { handoffResolve: {} },
+    { threadId: "healthy", calls: [send] }, { threadId: "managed", calls: [send] },
+    { calls: [{ tool: "watch_pull_request", args }] }, { calls: [{ ...send, args: { ...args, environmentId: "other" } }] },
+  ]) assert.throws(() => check(patch), /maintenance/);
+});
+
+test("维护恢复在写入前复核同一 run、活动与排队项", async () => {
+  const { refreshRecovery } = await import("./patrol-round.mjs");
+  const s = snap();
+  const at = Date.now() - 7200000;
+  const item = { id: "u", status: "running", fault: "stalled-queued", faultRunId: "active", lastActivityAt: at, queuedRunId: "receipt" };
+  s.environments[0].maintenance = [item];
+  const d = { environmentId: "e1", threadId: "u", calls: [{ tool: "t3_thread_interrupt" }] };
+  const thread = { status: "running", activeRunId: "active" };
+  const items = [{ type: "command_execution", updatedAt: new Date(at).toISOString() }, { type: "user_message", updatedAt: new Date().toISOString() }];
+  let queue = [{ queuedRunId: "receipt" }];
+  const read = async (name) => name === "t3_queue" ? { items: queue } : { thread, items };
+  await refreshRecovery(s, d, read);
+  thread.activeRunId = "new";
+  await assert.rejects(refreshRecovery(s, d, read), /证据已变化/);
+  thread.activeRunId = "active";
+  queue = [];
+  await assert.rejects(refreshRecovery(s, d, read), /证据已变化/);
+  const silent = { ...item, fault: "silent", queuedRunId: null };
+  s.environments[0].maintenance = [silent];
+  await refreshRecovery(s, d, read);
+  s.environments[0].maintenance = [item];
+  queue = [{ queuedRunId: "receipt" }];
+  items[0].updatedAt = new Date().toISOString();
+  await assert.rejects(refreshRecovery(s, d, read), /证据已变化/);
+});

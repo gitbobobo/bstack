@@ -14,6 +14,8 @@ import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { call, connect, hasSession, NO_SESSION } from "./t3-mcp.mjs";
 
+import { managedKeys, threadKey } from "./patrol-state.mjs";
+
 const KEEP = ["messageId", "runId", "threadId", "link", "status", "title", "settled", "watching", "queuedRunId", "delivery", "url", "state"];
 export function brief(v) {
   if (v == null || typeof v !== "object") return v;
@@ -24,8 +26,10 @@ export function brief(v) {
 
 export async function watchAll(snap) {
   const out = [];
+  const managed = managedKeys();
   for (const env of snap.environments ?? []) {
     for (const t of env.needsWatchThreads ?? []) {
+      if (!managed.has(threadKey(env.environmentId, t.id))) continue;
       const scope = { environmentId: env.environmentId, threadId: t.id };
       const before = await call("list_thread_pull_requests", scope).catch(() => null);
       for (const url of t.urls ?? []) {
@@ -49,9 +53,10 @@ export async function watchAll(snap) {
 
 export const isSettle = (c) => c?.tool === "t3_thread_organize" && c.args?.action === "settle";
 
-export async function runCalls(list, { allowSettle = false } = {}) {
+export async function runCalls(list, { allowSettle = false, roundValidated = false } = {}) {
   if (!Array.isArray(list)) throw new Error("calls 须是数组");
   const out = [];
+  const managed = roundValidated ? null : managedKeys();
   for (const [i, c] of list.entries()) {
     const label = c?.label ?? `#${i}`;
     if (!c || typeof c.tool !== "string" || !c.args || typeof c.args !== "object" || Array.isArray(c.args)) {
@@ -61,6 +66,10 @@ export async function runCalls(list, { allowSettle = false } = {}) {
     const scope = c.args.threadId ? { threadId: c.args.threadId, environmentId: c.args.environmentId } : {};
     if (isSettle(c) && !allowSettle) {
       out.push({ label, tool: c.tool, ...scope, ok: false, error: "settle 必须走 patrol-round run 的结案校验" });
+      continue;
+    }
+    if (managed && !managed.has(threadKey(scope.environmentId, scope.threadId))) {
+      out.push({ label, tool: c.tool, ...scope, ok: false, error: "无派出或交接台账，维护调用须走 patrol-round run" });
       continue;
     }
     try {

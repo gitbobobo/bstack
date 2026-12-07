@@ -76,6 +76,10 @@ export function managedThreadsOf(state, env = process.env) {
   return [...new Map(out.map((x) => [JSON.stringify([x.environmentId, x.threadId]), x])).values()];
 }
 
+export function managedKeys(state = loadState()) {
+  return new Set(managedThreadsOf(state).map((t) => threadKey(t.environmentId, t.threadId)));
+}
+
 function handoffTarget(entry) {
   const match = String(entry.launchedThreadLink ?? "").match(/^<?t3-thread:\/\/v2\/([^/]+)\/([^/<>]+)>?$/);
   return match && match[1] === entry.targetEnvironmentId ? { environmentId: match[1], threadId: match[2] } : null;

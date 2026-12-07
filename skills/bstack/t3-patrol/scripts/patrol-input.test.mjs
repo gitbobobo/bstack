@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -69,7 +69,11 @@ test("批量调用逐条执行，坏条目单独失败，结果可直接作补�
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const batchFile = put("calls.json", [{ label: "先成功发送", tool: "t3_thread_send", args: { environmentId: "e", threadId: "active" } }, { tool: "t3_thread_read", args: null }, null]);
-  const batch = spawn(process.execPath, [fileURLToPath(new URL("./patrol-batch.mjs", import.meta.url)), "--calls", batchFile], { env: { PATH: process.env.PATH, T3_MCP_URL: `http://127.0.0.1:${server.address().port}`, T3_MCP_BEARER_TOKEN: "test-only" } });
+  const config = mkdtempSync(join(tmpdir(), "batch-config-"));
+  t.after(() => rmSync(config, { recursive: true, force: true }));
+  mkdirSync(join(config, "state"));
+  writeFileSync(join(config, "state", "t3-dispatch.jsonl"), JSON.stringify({ event: "launched", environmentId: "e", threadId: "active" }));
+  const batch = spawn(process.execPath, [fileURLToPath(new URL("./patrol-batch.mjs", import.meta.url)), "--calls", batchFile], { env: { PATH: process.env.PATH, BSTACK_CONFIG_DIR: config, T3_MCP_URL: `http://127.0.0.1:${server.address().port}`, T3_MCP_BEARER_TOKEN: "test-only" } });
   t.after(() => { if (batch.exitCode === null) batch.kill(); });
   let batchOut = "", batchErr = "";
   batch.stdout.on("data", (b) => batchOut += b);

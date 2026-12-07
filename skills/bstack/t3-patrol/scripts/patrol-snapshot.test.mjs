@@ -38,6 +38,7 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
   const ledger = join(dir, "state", "t3-dispatch.jsonl");
   const records = top.map((tr) => ({ event: "launched", environmentId: "mini", threadId: tr.threadId, at: "2020-01-01T00:00:00Z" }));
   writeFileSync(ledger, records.map((r) => JSON.stringify(r)).join("\n"));
+  let stale = false;
   const reads = [];
   let malformedThread = null;
   let middleFlakyReads = 0;
@@ -54,6 +55,7 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
         let data;
         if (name === "t3_environment_links") data = { environmentId: "mini", links: [] };
         else if (name === "t3_thread_list") data = { threads: a.includeSubagents ? children : top, nextCursor: null };
+        else if (name === "t3_queue") data = { items: [{ queuedRunId: "queued-1" }] };
         else if (name === "t3_project_list") data = { projects: [{ id: "p", repositoryIdentity: { canonicalKey: REPO } }], nextCursor: null };
         else if (name === "list_thread_pull_requests") {
           detailReads.push(a.threadId);
@@ -76,6 +78,7 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
           data = { thread: { ...tr, worktreePath: tr.threadId === "discussion" ? null : "/fixture/worktree" },
             items: [{ position: 0, type: "user_message", text: "实现这个问题", updatedAt: now }, { position: 1, type: "assistant_message", text: "有实际实现进展", updatedAt: now }],
             recentRuns: [{ runId: `run-${tr.threadId}`, ordinal: 1, status: tr.status, startedAt: now, completedAt: now }], hasMore: false };
+          if (stale && a.threadId === "impl0" && a.view === "activity") for (const i of data.items) i.updatedAt = "2020-01-01T00:00:00Z";
         } else throw new Error(`未模拟的工具 ${name}`);
         result = { structuredContent: data };
       }
@@ -175,9 +178,11 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
     assert.deepEqual(e.projects, [{ id: "p", canonicalKey: REPO }], "完整快照带项目清单，供题库算各仓库可用池");
     assert.equal(e.candidates.find((x) => x.id === "background").hold.waitFor, "门禁结果");
   }
-  // 没有派出归属、也没建过 PR 的线程保留实际容量，但失败兜底、全量与独立体检都不能将它们捞回。
-  // impl3 不在台账里，但挂着 PR，照样纳管。
-  const protectedIds = ["impl0", "background", "discussion"];
+  const protectedIds = ["impl0", "impl3", "background", "discussion", "merged"];
+  top.find((x) => x.threadId === "impl3").pullRequests[0].source = "created";
+  top.find((x) => x.threadId === "merged").pullRequests[0].source = "manual";
+  top.find((x) => x.threadId === "background").title = "Act as 运维助手";
+  stale = true;
   writeFileSync(ledger, records.filter((r) => !protectedIds.includes(r.threadId)).concat([
     { event: "launched", environmentId: "other", threadId: "impl3" }, // 同名异环境不能冒认
     { event: "claimed", environmentId: "mini", threadId: "impl0" }, // 认领不等于派出
@@ -187,17 +192,17 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
     const { stdout } = await exec(process.execPath, [script, "--self", "self", ...mode], { env, timeout: 15000 });
     const e = JSON.parse(stdout).environments[0];
     assert.equal(e.capacity.used, 5, "归属排除不释放实际占用");
-    assert.ok(!detailReads.some((id) => protectedIds.includes(id)), "排除项仅可读容量元数据，不取活动或PR实况");
     if (mode.includes("--capacity-only")) {
       assert.ok(e.openThreads.some((x) => x.id === "impl0"), "派活查重仍保留非巡检线程");
       continue;
     }
-    assert.ok(e.candidates.some((x) => x.id === "impl3"), "建过 PR 的线程纳管");
-    assert.equal(e.checks.candidates, 6);
-    assert.equal(e.checks.patrolExcluded, 3);
-    assert.deepEqual(e.patrolExcluded.map((x) => [x.id, x.reason]), protectedIds.map((id) => [id, "非巡检派出且未建 PR"]));
-    for (const key of ["candidates", "failedTopLevel", "failedThreads", "needsWatchThreads", "needsRenameThreads", "convergenceAuditThreads"]) {
-      assert.ok(!e[key].some((x) => protectedIds.includes(x.id)), `${key} 不得包含排除项`);
+    assert.deepEqual(e.maintenance.map((x) => x.id).sort(), ["background", "impl0", "impl3"]);
+    assert.equal(e.maintenance.find((x) => x.id === "impl0").fault, "stalled-queued");
+    assert.equal(e.maintenance.find((x) => x.id === "impl0").queuedRunId, "queued-1");
+    assert.equal(e.maintenance.find((x) => x.id === "impl3").fault, "failed");
+    assert.equal(e.maintenance.find((x) => x.id === "background").needsRename, true);
+    for (const key of ["candidates", "needsWatchThreads", "convergenceAuditThreads"]) {
+      assert.ok(!e[key].some((x) => protectedIds.includes(x.id)), key);
     }
   }
   assert.deepEqual(errors, []);

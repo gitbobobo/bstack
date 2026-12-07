@@ -8,6 +8,7 @@
 
 - `hot`：分诊为有事的候选，完整快照字段；`triageReasons` 是它被叫醒的原因，取证从这里入手。`hold` 是线程状态表里上一轮的记录（`kind`、`action`、`count` 同类动作连发次数、`waitFor`、`recheckAt`）。
 - `rename`：静默线程只做命名体检，按 [命名](naming.md) 定标题，主动作记 `none`。
+- `maintenance`：只做命名与故障研判。`fault` 是补读信号；确认故障时在 `recoveryEvidence` 写实际活动、时间与恢复依据；续跑消息原样用输入的 `maintenanceRecoveryMessage`。只需改名就只提改名调用，取证失败就报告缺口。
 - `failed`：候选过滤外的失败线程，按 [故障恢复](recovery.md) 处理。
 - `handoff`：来源不在候选里的待交接项，按 [交接与 settle](handoff.md#待交接队列) 复核。
 - 任何条目带 `pendingHandoff` 时同样按该节复核。
@@ -29,11 +30,11 @@
 
 ## 2. 选主动作
 
-按 A → B → C 取首条命中。命名可与主动作并存（另加一个 `t3_thread_update` 调用）。
+先按 [命名](naming.md) 核命名项，再按 A 检查故障；两者可在同一条研判执行。仅维护的线程到此结束。纳管交付线程才继续按 B → C 取首条命中。
 
 ### A. 故障恢复
 
-failed、interrupted、非用户取消的 cancelled，以及 queued 超过 `thresholds.queuedMinutes`：按 [故障恢复](recovery.md) 取证并恢复，`kind:"recovery"`。已恢复运行的回到 B。
+failed、interrupted、非用户取消的 cancelled、queued 超过 `thresholds.queuedMinutes`，或 running 长时间无实际活动：按 [故障恢复](recovery.md) 取证并恢复，`kind:"recovery"`。恢复后按线程权限决定是否继续研判交付。
 
 ### B. 收敛与进展
 

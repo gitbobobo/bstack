@@ -7,14 +7,14 @@
 ## 输出结构
 
 - **顶层**：`generatedAt`（也是下一轮分诊的「上一轮」时点）、`lastRound`（`at`）、`pendingHandoffs`、`triage`（`full` 及原因，或增量起点 `since`）、`config`（含 `warnings`/`errors`）、`environmentsFile`（`unlisted` 是文件里没有的环境，`missing` 是文件里有但本轮没连上的别名）、`unreachable`。
-- **巡检排除** `environments[].patrolExcluded`：没有派出归属、也没建过 PR 的线程（`id`、`link`、`title`、`reason`），只参与容量与查重。
+- **仅维护**：`environments[].patrolExcluded` 列出不参与交付推进的线程；有命名、故障或取证异常的进入 `maintenance` 逐条研判，容量与查重照常计入。
 - **候选** `environments[].candidates`：已剔除巡检排除项、子代理线程、无工作树的派活模板线程、Fast Ship 审查线程（「代码审查 · PR #N」「视觉审查 · PR #N」）、探测线程和本线程，剔除数在 `delegatedExcluded`。
   - 每条带 `triage`（`hot`/`quiet`）、`triageReasons`，线程状态表有记录时带 `hold`。
   - 有事候选带全部字段：`link`、`status`、`hasWorktree`、`prs`、`lastMsgAt`、`lastRunEndedAt`、最近 3 次 `runs`、`pendingRequestCount`、`task`（首条用户消息）、`tail`（最后 4 条消息，保留首尾共 600 字）、`prHealth`；在跑的还有 `distinctRecentCommands`（最近 30 个工具调用里不同命令数）、`sampleCommand`、`minutesSinceLastMessage`。
   - `bgKills`：尾部 60 条活动里，带单独 `&` 的后台启动以超时结束的次数（`count`）、最近时间（`lastAt`）与命令（`sample`）。
   - `waitingResources`：线程停着且最后一条消息以 `【等待资源】` 开头，带标记时间与首行。
 - **PR 实况** `candidates[].prHealth[]`（逐 open PR）：`head`/`headAt`；`headReview`/`reviewsOnHead`（PENDING 与请求审查不算）；`checks[]`（这个 HEAD 上每个检查的最新状态）及汇总 `failChecks`、`pendingChecks`；`latestAt` 晚于线程 `lastMsgAt` 时 `prs` 标 `(stale)`；`lastCommentAt`/`lastCommentBy`、`mergeable`、`openHours`、`rounds`、`inline24h`/`inlineP0P2`。
-- **失败清单** `failedThreads`：候选内失败线程加 `failedTopLevel`（被过滤、但状态是 failed/interrupted/cancelled 的顶层线程），`source` 标来源；巡检排除项、探测与 Fast Ship 审查失败不进清单。
+- **失败清单** `failedThreads`：候选内失败线程加 `failedTopLevel`（被过滤、但状态是 failed/interrupted/cancelled 的顶层线程），`source` 标来源；仅维护线程的失败标 `source:"maintenance"`；探测与 Fast Ship 审查失败不进清单。
 - **体检清单**：`needsWatchThreads`（有 open PR 没挂监听，start 已代挂）、`needsRenameThreads`（`reasons`：`raw` 原文堆砌、`wide` 超宽、`stale-id` 缺 open PR 号）、`convergenceAuditThreads`（PR 开着超过 `convergenceAudit.openHours` 或审查超过 `reviewRounds` 轮，且 24 小时内仍有 P0–P2）。
 - **计数** `checks`：巡检排除、候选、有事、静默与各清单条数，汇报只引这里的数字。
 - **容量** `environments[].capacity`：两池（`heavy`/`general`）的 `max`/`used`/`occupying`，`poolByRepo`、`freeByRepo`、`blocked`（本机磁盘低于保底，或有线程在等资源；非空时可建数全为 0）、`decisions[]`（逐线程是否占位及原因）、`unverifiedThreads`（状态读取失败、保守占位）。只有当前执行中的线程占位，计数规则在 `patrol-capacity.mjs`。`--capacity-only` 只输出容量、`projects` 与 `openThreads`。

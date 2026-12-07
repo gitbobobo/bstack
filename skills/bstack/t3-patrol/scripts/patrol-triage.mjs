@@ -62,6 +62,7 @@ export function triageOf(c, { since, thresholds, now = Date.now(), deviceFreed =
   // 交接是未销账的工作，不依赖来源消息变化或来源设备释放资源。
   if (c.pendingHandoff) reasons.push("待交接未销账");
   if (c.incomplete || c.error) reasons.push("取证失败");
+  if (c.fault === "stalled-queued") reasons.push("运行久无活动且有排队回执");
   if (FAILED.has(c.status)) reasons.push("失败");
   if ((c.pendingRequestCount ?? 0) > 0) reasons.push("待答请求");
   if (QUEUED.has(c.status) && ms(c.lastRunEndedAt) && now - ms(c.lastRunEndedAt) > thresholds.queuedMinutes * 60000) reasons.push("排队超时");

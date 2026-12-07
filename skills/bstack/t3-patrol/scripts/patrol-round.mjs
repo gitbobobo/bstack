@@ -21,8 +21,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { call, connect, hasSession, NO_SESSION } from "./t3-mcp.mjs";
 import { isSettle, runCalls, watchAll } from "./patrol-batch.mjs";
+import { inspectMaintenance } from "./patrol-maintenance.mjs";
 import { PATROL_MODEL } from "./patrol-config.mjs";
-import { commitRound, loadState, putHandoff, recordDecisions, resolveHandoff, saveState, threadKey } from "./patrol-state.mjs";
+import { commitRound, loadState, managedKeys, putHandoff, recordDecisions, resolveHandoff, saveState, threadKey } from "./patrol-state.mjs";
 
 const SCRIPTS = dirname(fileURLToPath(import.meta.url));
 const DISPATCH = join(SCRIPTS, "..", "..", "t3-dispatch", "scripts");
@@ -42,12 +43,14 @@ export function judgeBatches(snap, { size = 4 } = {}) {
       seen.add(threadKey(env.environmentId, c.id));
     }
     for (const f of env.failedThreads ?? []) if (f.source === "filtered") items.push({ kind: "failed", ...f });
+    for (const m of env.maintenance ?? []) items.push({ ...m, kind: "maintenance" });
+    for (const x of env.patrolExcluded ?? []) seen.add(threadKey(env.environmentId, x.id));
     for (const h of handoffs) {
       if (h.sourceEnvironmentId === env.environmentId && !seen.has(threadKey(h.sourceEnvironmentId, h.sourceThreadId))) items.push({ kind: "handoff", id: h.sourceThreadId, link: h.sourceLink, title: h.task, pendingHandoff: h });
     }
     for (const it of items) {
       const h = handoffs.find((x) => x.sourceEnvironmentId === env.environmentId && x.sourceThreadId === it.id);
-      if (h) it.pendingHandoff = h;
+      if (h && it.kind !== "maintenance") it.pendingHandoff = h;
     }
     for (let i = 0; i < items.length; i += size) batches.push({ environmentId: env.environmentId, alias: env.alias ?? env.label, items: items.slice(i, i + size) });
   }
@@ -79,10 +82,12 @@ export function packOf(snap, { dir, batches, watch = [], dispatch }) {
     watch: { added: watch.filter((w) => w.result).length, skipped: watch.filter((w) => w.skipped).length, failed: failedWatch.map((w) => `${w.url}：${w.error}`) },
     maxConcurrent: snap.config?.subagents?.maxConcurrent ?? 3,
     judge: batches.map((b, i) => ({ file: join(dir, `judge-${i + 1}.json`), out: join(dir, `judge-${i + 1}.out.json`), env: b.alias, items: b.items.length })),
-    handoffs: (snap.pendingHandoffs ?? []).map((h) => ({ source: h.sourceLink, target: h.targetEnvironmentId, blocker: h.blocker, launched: h.launchedThreadLink ?? null })),
+    handoffs: (snap.pendingHandoffs ?? []).filter((h) => !snap.environments?.some((e) => e.environmentId === h.sourceEnvironmentId && e.patrolExcluded?.some((x) => x.id === h.sourceThreadId))).map((h) => ({ source: h.sourceLink, target: h.targetEnvironmentId, blocker: h.blocker, launched: h.launchedThreadLink ?? null })),
     dispatch,
   };
 }
+
+export const recoveryMessage = "【巡检恢复】请在原工作区核对已有工作，恢复到故障前的中断点，保留排队中的用户指令。本次维护只核验恢复情况。";
 
 export function judgeInput(snap, batch, { out }) {
   return {
@@ -90,10 +95,50 @@ export function judgeInput(snap, batch, { out }) {
     thresholds: snap.config?.thresholds, convergenceAudit: snap.config?.convergenceAudit, modelSelection: PATROL_MODEL,
     environment: { alias: batch.alias, environmentId: batch.environmentId },
     items: batch.items, out,
+    ...(batch.items.some((i) => i.kind === "maintenance") ? { maintenanceRecoveryMessage: recoveryMessage } : {}),
     commands: {
       evidence: `node ${join(SCRIPTS, "patrol-evidence.mjs")} --thread <threadId>@${batch.environmentId} [--pr <owner/repo#N>@<PR URL>] [--after <position>] [--queue]`,
     },
   };
+}
+
+// 执行边界以快照身份为准，整批校验先于任何副作用。
+export function validateMaintenance(snap, decisions, managed = managedKeys()) {
+  const restricted = new Map();
+  for (const env of snap.environments ?? []) {
+    for (const item of [...(env.patrolExcluded ?? []), ...(env.maintenance ?? [])]) {
+      restricted.set(threadKey(env.environmentId, item.id), item);
+    }
+  }
+  for (const d of decisions) {
+    const key = threadKey(d.environmentId, d.threadId);
+    const item = restricted.get(key) ?? (managed.has(key) ? null : {});
+    for (const h of [d.handoff, d.handoffResolve].filter(Boolean)) {
+      if (!managed.has(sourceKey(h)) || restricted.has(sourceKey(h))) throw new Error("maintenance 禁止交接");
+    }
+    if (item && (d.handoff || d.handoffResolve || d.closeout || !["none", "report", "rename", "send", "interrupt"].includes(d.action))) throw new Error("maintenance 动作越界");
+    for (const c of d.calls ?? []) {
+      const target = threadKey(c.args?.environmentId, c.args?.threadId);
+      if (!item && !restricted.has(target) && (!c.args?.threadId || managed.has(target))) continue;
+      if (!item || key !== target) throw new Error("maintenance 调用目标不符");
+      if (item.needsRename && c.tool === "t3_thread_update" && c.args.action === "rename" && hasRef(c.args.title)) continue;
+      if (c.tool === "t3_thread_send" && (c.args.message !== recoveryMessage || Object.keys(c.args).some((k) => !["threadId", "environmentId", "mode", "message"].includes(k)))) throw new Error("maintenance 续跑只允许研判输入中的恢复消息");
+      if (item.fault && ["send", "interrupt"].includes(d.action) && hasRef(d.recoveryEvidence) && ["t3_thread_interrupt", "t3_thread_send"].includes(c.tool)) continue;
+      throw new Error("maintenance 只允许命名或有证据的故障恢复");
+    }
+  }
+}
+
+export async function refreshRecovery(snap, d, read = call) {
+  const item = snap.environments.find((e) => e.environmentId === d.environmentId)?.maintenance?.find((m) => m.id === d.threadId);
+  if (!item || !(d.calls ?? []).some((c, i) => !d.results?.[i]?.ok && c.tool !== "t3_thread_update")) return;
+  const scope = { environmentId: d.environmentId };
+  const r = await read("t3_thread_read", { ...scope, threadId: d.threadId, limit: 1, maxCharsPerItem: 1 });
+  const health = await inspectMaintenance({ ...r.thread, threadId: d.threadId }, scope, snap.config.thresholds, Date.now(), read);
+  if (!item.faultRunId || health.faultRunId !== item.faultRunId || health.fault !== item.fault ||
+      health.lastActivityAt !== item.lastActivityAt || health.queuedRunId !== item.queuedRunId || r.thread?.status !== item.status) {
+    throw new Error("maintenance 故障证据已变化或缺少 run 身份，请重新研判");
+  }
 }
 
 export function mergeDecisions(lists) {
@@ -148,8 +193,9 @@ async function verify(c, result) {
     if (c.tool === "t3_thread_update") return { verified: h.thread?.title === c.args.title ? "renamed" : "title-mismatch" };
     if (c.tool === "t3_thread_organize") return { verified: h.thread?.settled ? "settled" : "not-settled" };
     if (c.tool !== "t3_thread_send") return { verified: h.thread?.status ?? "unknown" };
+    if (result?.queuedRunId && (!result.runId || result.delivery === "queued")) return { verified: "queued", queuedRunId: result.queuedRunId };
     const runs = h.recentRuns ?? [];
-    const run = (result?.runId && runs.find((r) => (r.runId ?? r.id) === result.runId)) || runs[0];
+    const run = result?.runId ? runs.find((r) => (r.runId ?? r.id) === result.runId) : null;
     if (run && STARTED.has(run.status)) return { verified: run.status, runId: run.runId ?? run.id };
     if (waited >= VERIFY_MAX) return { verified: run?.status ?? "not-started" };
     await sleep(VERIFY_STEP);
@@ -168,7 +214,7 @@ export function reportOf(snap, decisions, { dispatch = null } = {}) {
     const quiet = (e.candidates ?? []).filter((c) => c.triage === "quiet");
     if (quiet.length) lines.push(`- 静默 ${quiet.length} 个：${quiet.map((c) => c.title).join("、")}`);
     const k = e.checks ?? {};
-    lines.push(`- 例行复核：失败 ${k.failedThreads ?? "未知"}，缺监听 ${k.needsWatchThreads ?? "未知"}，命名 ${k.needsRenameThreads ?? "未知"}，久审 ${k.convergenceAuditThreads ?? "未知"}，巡检排除 ${k.patrolExcluded ?? "未知"}；容量 ${poolText(e.capacity) || "未知"}`);
+    lines.push(`- 例行复核：失败 ${k.failedThreads ?? "未知"}，缺监听 ${k.needsWatchThreads ?? "未知"}，命名 ${k.needsRenameThreads ?? "未知"}，久审 ${k.convergenceAuditThreads ?? "未知"}，仅维护 ${k.patrolExcluded ?? "未知"}；容量 ${poolText(e.capacity) || "未知"}`);
   }
   for (const u of snap.unreachable ?? []) lines.push("", `### ${u.alias ?? u.label}`, `- 不可达：${u.error ?? u.status}`);
   if (dispatch) {
@@ -247,6 +293,8 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
     } else if (cmd === "run") {
       if (!hasSession()) throw new Error(NO_SESSION);
       const decisions = readJson(decisionsFile);
+      const snap = readJson(join(dir, "snapshot.json"));
+      validateMaintenance(snap, decisions);
       const state = loadState();
       const pending = [...state.pendingHandoffs, ...decisions.flatMap((d) => d.handoff ? [d.handoff] : [])];
       for (const d of decisions) {
@@ -261,6 +309,14 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
       const fresh = [];
       for (const d of decisions) {
         d.results ??= [];
+        try {
+          await refreshRecovery(snap, d);
+        } catch (e) {
+          for (const [i, c] of (d.calls ?? []).entries()) {
+            if (!d.results[i]?.ok) d.results[i] = { tool: c.tool, ok: false, error: e.message };
+          }
+          continue;
+        }
         for (const [i, c] of (d.calls ?? []).entries()) {
           if (d.results[i]?.ok) continue;
           const blocked = settleGuard(d, c, pending);
@@ -268,7 +324,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
             d.results[i] = { tool: c.tool, ok: false, error: blocked };
             continue;
           }
-          [d.results[i]] = await runCalls([{ label: `${d.title ?? d.threadId} #${i}`, ...c }], { allowSettle: isSettle(c) });
+          [d.results[i]] = await runCalls([{ label: `${d.title ?? d.threadId} #${i}`, ...c }], { allowSettle: isSettle(c), roundValidated: true });
           fresh.push([d.results[i], c]);
         }
       }
@@ -285,7 +341,8 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
       try { decisions = readJson(decisionsFile); } catch (e) { if (e.code !== "ENOENT") throw e; }
       const state = loadState();
       const alive = new Set((snap.environments ?? []).flatMap((e) => (e.candidates ?? []).map((c) => threadKey(e.environmentId, c.id))));
-      recordDecisions(state, decisions, { alive });
+      validateMaintenance(snap, decisions);
+      recordDecisions(state, decisions.filter((d) => alive.has(threadKey(d.environmentId, d.threadId))), { alive });
       commitRound(state, snap);
       saveState(state);
       const dispatchFile = opt("dispatch");

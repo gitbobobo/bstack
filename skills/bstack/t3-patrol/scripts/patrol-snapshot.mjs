@@ -17,6 +17,7 @@ export { isReviewBot } from "./patrol-capacity.mjs";
 import { call, connect, hasSession, NO_SESSION, pool } from "./t3-mcp.mjs";
 import { configure as configurePr, prLiveOf } from "./pr-live.mjs";
 import { loadState, managedThreadsOf, threadKey } from "./patrol-state.mjs";
+import { inspectMaintenance } from "./patrol-maintenance.mjs";
 import { bgKillsOf, fullRoundOf, triageOf, WAIT_MARK } from "./patrol-triage.mjs";
 
 const args = process.argv.slice(2);
@@ -349,16 +350,29 @@ async function snapshotEnv(env) {
   const top = all.filter((t) => !isSubagent(t));
   const rootsP = liveSubagentRoots(env.isLocal ? null : env.environmentId, top).then((roots) => ({ roots }), (error) => ({ error }));
   const eligible = top.filter((t) => !isReviewBot(t) && !isProbe(t) && t.threadId !== SELF);
-  // 建过 PR 即视为用户把线程交给巡检推进，与台账派出同等纳管。
-  const owned = (t) => isManaged(env.environmentId, t.threadId) || (t.pullRequests ?? []).length > 0;
-  const patrolExcluded = eligible.filter((t) => !owned(t)).map((t) => ({
-    id: t.threadId, link: t.link, title: clip(t.title, 80), reason: "非巡检派出且未建 PR",
-  }));
-  const candidates = eligible.filter(owned);
-  const enriched = await pool(candidates, CONC, async (t) => {      const base = {
+  // 命名和故障检查覆盖所有合格顶层线程。
+  const scope = env.isLocal ? {} : { environmentId: env.environmentId };
+  const maintenance = [];
+  const patrolExcluded = [];
+  const idleStates = new Map();
+  const classified = await pool(eligible, CONC, async (t) => {
+    const naming = renameOf(t.title, (t.pullRequests ?? []).filter((p) => p.source === "created").map((p) => `${p.repository}#${p.number}:${p.state}`));
+    const health = await inspectMaintenance(t, scope, CFG.thresholds, now);
+    if (isManaged(env.environmentId, t.threadId)) return { ...t, ...health };
+    const item = { id: t.threadId, title: clip(t.title, 80), link: t.link, status: t.status, scope: "maintenance", ...naming, ...health };
+    if (health.fault || naming.needsRename || health.error) maintenance.push(item);
+    patrolExcluded.push({ id: item.id, title: item.title, link: item.link, reason: "无派出或交接目标台账" });
+    idleStates.set(t.threadId, await idleStateOf(scope, t));
+    return null;
+  });
+  const candidates = classified.filter(Boolean);
+  const owned = (t) => candidates.some((c) => c.threadId === t.threadId);
+  const enriched = await pool(candidates, CONC, async (t) => {
+      const base = {
         id: t.threadId,
         link: t.link,
         title: clip(t.title, 80),
+        fault: t.fault, queuedRunId: t.queuedRunId, lastActivityAt: t.lastActivityAt,
         createdBy: t.createdBy,
         status: t.status,
         updatedAt: t.updatedAt,
@@ -417,10 +431,7 @@ async function snapshotEnv(env) {
   });
   const byId = new Map(enriched.map((x) => [x.id, x]));
   // 排除的是巡检处置，不是实际占用；仅补容量所需的只读绑定/run/资源字段。
-  const scope = env.isLocal ? {} : { environmentId: env.environmentId };
-  await pool(eligible.filter((t) => !owned(t)), CONC, async (t) => {
-    byId.set(t.threadId, await idleStateOf(scope, t));
-  });
+  for (const [id, state] of idleStates) byId.set(id, state);
   const waiting = top.filter((t) => byId.get(t.threadId)?.waitingResources && countsCapacity(t, SELF)).map((t) => clip(t.title, 40));
   const { occupying, capacity, projects } = await occupancyOf(env, top, (t) => byId.get(t.threadId), now, rootsP, waiting);
   const prevUsed = STATE.lastRound?.occupancy?.[env.environmentId];
@@ -467,6 +478,7 @@ async function snapshotEnv(env) {
         tail: x.tail,
         source: "candidates",
       })),
+    ...maintenance.filter((x) => x.fault === "failed").map((x) => ({ ...x, source: "maintenance" })),
     ...failedTopLevel,
   ];
   // 三项体检各给一份环境级清单，巡检逐条处理、逐条对账，不必再遍历候选找开关。
@@ -476,6 +488,7 @@ async function snapshotEnv(env) {
   const needsRenameThreads = real
     .filter((x) => x.needsRename)
     .map((x) => ({ id: x.id, title: x.title, reasons: x.renameReasons, prs: x.prs, task: x.task, tail: x.tail }));
+  needsRenameThreads.push(...maintenance.filter((x) => x.needsRename));
   const convergenceAuditThreads = real
     .filter((x) => x.needsConvergenceAudit)
     .map((x) => ({ id: x.id, link: x.link, prs: x.convergenceAuditPrs }));
@@ -491,6 +504,7 @@ async function snapshotEnv(env) {
     candidates: real.map((x) => (x.triage === "quiet" ? pick(x, QUIET_FIELDS) : x)),
     delegatedExcluded: enriched.length - real.length,
     patrolExcluded,
+    maintenance,
     failedTopLevel,
     failedThreads,
     needsWatchThreads,
