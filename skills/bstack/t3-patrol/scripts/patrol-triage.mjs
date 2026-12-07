@@ -45,7 +45,28 @@ export const WAIT_MARK = "【等待资源】";
 
 // c 是快照候选（含 prHealth 判定字段、waitingResources）；since 是上一轮快照时间（全量时为 null）；
 // deviceFreed 表示这台设备的占用比上一轮少了（有线程结束，资源可能已释放）。
-const PERSISTENT = /^(?:未结 PR 停驻超时|PR 已合并未收结|消息沉默|久审)$|久未出结论$|HEAD 无审查与检查$/;
+const PERSISTENT = /^(?:未结 PR 停驻超时|PR 已合并未收结|消息沉默|久审|待交接未销账|待交接排队建线|待交接等待接手|待交接等用户决定)$|久未出结论$|HEAD 无审查与检查$/;
+
+function handoffReasonsOf(c, { thresholds, now, hold }) {
+  const h = c.pendingHandoff;
+  if (!h) return [];
+  // 已建线的交接：目标异常、排队超时或已出现实质工作活动时立即唤醒验收；仍在准备或刚启动则走持续等待（可被 recheckAt 压住）。
+  if (h.launchedThreadLink) {
+    const t = c.handoffTarget;
+    if (!t) return ["待交接未销账"];
+    if (t.error || FAILED.has(t.status)) return ["交接目标异常"];
+    if (QUEUED.has(t.status) && ms(t.queuedSince) && now - ms(t.queuedSince) > thresholds.queuedMinutes * 60000) return ["交接目标排队超时"];
+    if (t.hasWorkActivity) return ["交接目标已有进展"];
+    return ["待交接等待接手"];
+  }
+  // 等用户授权的交接由报告直接呈报「需要你决定」，不每轮重判；到期或来源变化再复核。
+  if (h.needsUser) return ["待交接等用户决定"];
+  // 已写 launch 且无 needsUser 的就绪交接由 dispatch-queue 自动按空位建线，不每轮唤醒研判。
+  if (h.launch) return ["待交接排队建线"];
+  // 未写 launch 的阻塞交接：目标仓库所在池出现空位时立即唤醒复核阻塞是否已解除（无 hold 时原样报「待交接未销账」）。
+  if (c.handoffTargetPoolReady && hold?.recheckAt) return ["交接目标池有空位"];
+  return ["待交接未销账"];
+}
 
 export function triageOf(c, { since, thresholds, now = Date.now(), deviceFreed = false, resourceWakeHours = 3, hold = null }) {
   const reasons = [];
@@ -59,8 +80,8 @@ export function triageOf(c, { since, thresholds, now = Date.now(), deviceFreed =
   };
 
   if (s === null) reasons.push("全量");
-  // 交接是未销账的工作，不依赖来源消息变化或来源设备释放资源。
-  if (c.pendingHandoff) reasons.push("待交接未销账");
+  // 交接按目标状态与是否已写 launch 精细分诊：就绪待建线/等待中可受 recheckAt 压制，目标进展/异常/目标池空出立即叫醒。
+  if (c.pendingHandoff) reasons.push(...handoffReasonsOf(c, { thresholds, now, hold }));
   if (c.incomplete || c.error) reasons.push("取证失败");
   if (c.fault === "stalled-queued") reasons.push("运行久无活动且有排队回执");
   if (FAILED.has(c.status)) reasons.push("失败");
@@ -71,7 +92,13 @@ export function triageOf(c, { since, thresholds, now = Date.now(), deviceFreed =
 
   if (RUNNING.has(c.status)) {
     if ((c.recentToolCalls ?? 0) >= 10 && (c.distinctRecentCommands ?? 99) < thresholds.minDistinctCommands) reasons.push("疑似空转");
-    if ((c.minutesSinceLastMessage ?? 0) > thresholds.silenceMinutes) reasons.push("消息沉默");
+    // 优先看最近实质活动时间（未四舍五入），避免在跑且持续执行工具的线程因未发长消息被误报沉默；缺失时回退消息沉默。
+    const silentMs = Number.isFinite(c.lastActivityAt) ? now - c.lastActivityAt : null;
+    if (silentMs !== null) {
+      if (silentMs > thresholds.silenceMinutes * 60000) reasons.push("消息沉默");
+    } else if ((c.minutesSinceLastMessage ?? 0) > thresholds.silenceMinutes) {
+      reasons.push("消息沉默");
+    }
   } else if (!QUEUED.has(c.status)) {
     if (after(c.lastMsgAt) || after(c.lastRunEndedAt)) reasons.push("上轮后有新活动");
     const hasOpenPr = (c.prHealth ?? []).length > 0 || (c.prs ?? []).some((p) => /:open\b/.test(p));

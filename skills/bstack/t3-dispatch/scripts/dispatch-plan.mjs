@@ -13,13 +13,17 @@
 //   skip        以上都没有待办时的原因：不写切片、不派补货子代理
 // 粗排只是排序提示：按标题与标签关键词归类（崩溃/丢数据 → 门禁/构建/发版 → 安全 → 功能错误 → 性能 → 体验 → 重构），用户优先标签在先。
 
+import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { loadConfig } from "./dispatch-config.mjs";
 import { ledgerSummary, readLedger, run } from "./issue-source.mjs";
 import { loadEnvironments } from "../../t3-patrol/scripts/patrol-config.mjs";
 import { call, connect, hasSession, pool } from "../../t3-patrol/scripts/t3-mcp.mjs";
+
+const execFileAsync = promisify(execFile);
 
 import { labelPolicy } from "./dispatch-labels.mjs";
 import { fresh, readPool, refillStatus, stockOf } from "./candidate-pool.mjs";
@@ -114,13 +118,15 @@ export function skipReasonOf(r) {
 const SCRIPTS = dirname(fileURLToPath(import.meta.url));
 export const briefName = (repo) => `${repo.replace(/[^\w.-]+/g, "_")}.json`;
 
-// 补货子代理的唯一输入：只含本仓库的切片与命令用法，省掉子代理自己摸大文件结构。
-export function repoBriefOf(plan, repo, { capacity, ledger = [], scripts = SCRIPTS } = {}) {
+// 补货子代理的唯一输入：只含本仓库的切片与命令用法，附带池 revision 与 deviceReviews 原条目，省掉子代理反复调脚本。
+export function repoBriefOf(plan, repo, { capacity, ledger = [], scripts = SCRIPTS, poolRevision = null, candidatePool = null } = {}) {
   const r = plan.repos.find((x) => x.repo === repo);
   const s = plan.refill.find((x) => x.repo === repo);
   const summary = ledgerSummary(ledger);
   const mine = (e) => e.repo === repo;
-  const pool = join(scripts, "candidate-pool.mjs");
+  const poolScript = join(scripts, "candidate-pool.mjs");
+  const reviewIds = new Set((r.deviceReviews ?? []).map((x) => x.id));
+  const deviceReviewEntries = candidatePool ? (candidatePool[repo] ?? []).filter((e) => reviewIds.has(e.id)) : [];
   return {
     repo,
     need: r.deficit,
@@ -129,6 +135,8 @@ export function repoBriefOf(plan, repo, { capacity, ledger = [], scripts = SCRIP
     devices: r.devices,
     deviceGaps: r.deviceGaps,
     deviceReviews: r.deviceReviews,
+    ...(poolRevision ? { poolRevision } : {}),
+    ...(deviceReviewEntries.length ? { deviceReviewEntries } : {}),
     maxAgeHours: s.maxAgeHours,
     openThreads: (capacity?.environments ?? []).flatMap((e) => (e.openThreads ?? []).map((t) => ({ ...t, environmentId: e.environmentId }))),
     shortlist: r.shortlist,
@@ -141,9 +149,9 @@ export function repoBriefOf(plan, repo, { capacity, ledger = [], scripts = SCRIP
     commands: {
       list: `node ${join(scripts, "issue-source.mjs")} list --repo ${repo} --excerpt 0`,
       show: `node ${join(scripts, "issue-source.mjs")} show --repo ${repo} --id <list 输出的 id，不是 ref>`,
-      pool: `node ${pool} list --repo ${repo}`,
-      validate: `node ${pool} validate --file <patch.json>`,
-      apply: `node ${pool} apply --repo ${repo} --file <patch.json>`,
+      pool: `node ${poolScript} list --repo ${repo}`,
+      validate: `node ${poolScript} validate --file <patch.json>`,
+      apply: `node ${poolScript} apply --repo ${repo} --file <patch.json>`,
     },
   };
 }
@@ -175,16 +183,41 @@ export async function searchDupes(plan, capacity, callTool = call) {
   }
 }
 
-// 供 patrol-round start 直接调用：读配置、来源与池，查重后写切片。
+// 供 patrol-round start 直接调用：读配置、并发拉缺货仓库的只读来源列表、查重后写切片。
 export async function refillPlan({ capacity, briefDir, excerpt = 0, connected = false }) {
   const { config, errors } = loadConfig();
   if (errors.length) throw new Error(errors.join("；"));
   const warnings = [];
   let candidatePool = {};
-  try { candidatePool = readPool().state.repos; }
-  catch (e) { warnings.push(`候选池读取失败，本轮按空库存补货、保留原文件：${e.message}`); }
+  let poolRevision = null;
+  try {
+    const loaded = readPool();
+    candidatePool = loaded.state.repos;
+    poolRevision = loaded.revision;
+  } catch (e) {
+    warnings.push(`候选池读取失败，本轮按空库存补货、保留原文件：${e.message}`);
+  }
   const ledger = readLedger();
-  const plan = buildPlan({ capacity, config, environments: loadEnvironments().environments, ledger, listOf: (repo) => run("list", { repo, excerpt }), candidatePool });
+  const environments = loadEnvironments().environments;
+  const activeIds = new Set(ledgerSummary(ledger).active.map((e) => e.id));
+  const stock = config.stock ?? {};
+  const needRepos = refillStatus({
+    repos: config.repos, pool: { repos: candidatePool }, envs: capacity.environments ?? [], environments,
+    activeIds, multiplier: stock.multiplier, maxAgeHours: stock.maxAgeHours,
+  }).filter((x) => x.deficit > 0 || x.deviceGaps.length).map((x) => x.repo);
+  const issueScript = join(SCRIPTS, "issue-source.mjs");
+  const listedEntries = await pool(needRepos, 4, async (repo) => {
+    const { stdout } = await execFileAsync(process.execPath, [issueScript, "list", "--repo", repo, "--excerpt", String(excerpt)], {
+      encoding: "utf8", timeout: 60000, maxBuffer: 64 * 1024 * 1024,
+    });
+    return [repo, JSON.parse(stdout)];
+  });
+  const listedByRepo = new Map(listedEntries);
+  const plan = buildPlan({
+    capacity, config, environments, ledger,
+    listOf: (repo) => listedByRepo.get(repo) ?? run("list", { repo, excerpt }),
+    candidatePool,
+  });
   if (plan.repos.length && hasSession()) {
     if (!connected) await connect("t3-dispatch-plan");
     await searchDupes(plan, capacity);
@@ -199,7 +232,7 @@ export async function refillPlan({ capacity, briefDir, excerpt = 0, connected = 
     plan.briefs = {};
     for (const r of work) {
       const file = join(briefDir, briefName(r.repo));
-      writeFileSync(file, `${JSON.stringify(repoBriefOf(plan, r.repo, { capacity, ledger }), null, 1)}\n`);
+      writeFileSync(file, `${JSON.stringify(repoBriefOf(plan, r.repo, { capacity, ledger, poolRevision, candidatePool }), null, 1)}\n`);
       plan.briefs[r.repo] = file;
     }
   }

@@ -48,7 +48,7 @@ node <技能目录>/scripts/dispatch-queue.mjs --capacity /tmp/t3-dispatch-capac
 - `handoffs[].blocked`：「等你授权」的交接不建线、不占池，原样进报告「需要你决定」；其余按目标设备和池列明等待原因，设备不可达时列目标环境。
 - `launched[].pending`：工作树还在准备，认领与台账已保留，算派出成功，下一轮巡检核对。
 - `launched[].duplicate`：已有未结线程，题目已移出题库，报告附该线程 link。
-- `launched[].error`：身份核验或查重失败时未认领；主问题认领失败说明已被认领。建线失败或 run 已失败时脚本已归还认领（见 `released`），题目留在题库；巡检派活失败按 [巡检故障恢复](../t3-patrol/references/recovery.md#重试) 处理，独立派活按「派活模型」处理；已建线程在原线程续跑，恢复后对归还的问题重新认领并 `record` 到原线程。建线请求报错且无法确认是否已创建时，先按编号查重。
+- `launched[].error`：身份核验或查重失败时未认领；主问题认领失败说明已被认领。建线明确失败或 run 已失败时脚本已归还认领（见 `released`），题目留在题库；建线响应丢失（结果未知）时保留认领与 `clientRequestId`、题目留库且暂不出队，交由补货对账（`ledgerStale`）按编号查重后补记或归还。巡检派活失败按 [巡检故障恢复](../t3-patrol/references/recovery.md#重试) 处理，独立派活按「派活模型」处理；已建线程在原线程续跑，恢复后对归还的问题重新认领并 `record` 到原线程。
 - `dropped`：来源已关闭、出了 PR、离开准入或加了暂缓，已移出题库；`recheck`：来源有更新，已改回待核。由出队复核发现的库存缺口在下次补货时处理。
 - `idle`：余位及脚本判定的原因，逐池转述 `reason`。
 

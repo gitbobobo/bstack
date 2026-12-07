@@ -10,9 +10,31 @@ export const hasSession = () => Boolean(URL_ && AUTH);
 export const NO_SESSION =
   "缺少 T3 MCP 会话（T3_ACP_MCP_* 或 T3_MCP_URL / T3_MCP_BEARER_TOKEN，当前 harness 未向 shell 注入）：改用 MCP 工具按技能步骤手工取证。";
 
+const READ_ONLY_TOOLS = new Set([
+  "t3_environment_links",
+  "t3_thread_list",
+  "t3_thread_read",
+  "t3_thread_search",
+  "t3_project_list",
+  "list_thread_pull_requests",
+  "device_list",
+  "orchestrator_capabilities",
+  "task_status",
+]);
+
+function isRetryable(method, params) {
+  if (method === "initialize") return true;
+  if (method !== "tools/call") return false;
+  const name = params?.name;
+  if (READ_ONLY_TOOLS.has(name)) return true;
+  if (name === "t3_queue" && ["list", "read"].includes(params?.arguments?.action)) return true;
+  if (name === "t3_pending_request" && params?.arguments?.action === "list") return true;
+  return false;
+}
+
 let sid = null;
 let seq = 0;
-export async function rpc(method, params, attempt = 0) {
+export async function rpc(method, params, attempt = 0, { timeoutMs = null } = {}) {
   const headers = {
     "content-type": "application/json",
     accept: "application/json, text/event-stream",
@@ -21,17 +43,31 @@ export async function rpc(method, params, attempt = 0) {
   if (sid) headers["mcp-session-id"] = sid;
   let res;
   try {
-    res = await fetch(URL_, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: ++seq, method, params }) });
+    res = await fetch(URL_, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++seq, method, params }),
+      ...(timeoutMs && timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+    });
   } catch (e) {
-    // 传输层失败（ECONNRESET / fetch failed）重试一次；MCP 的读接口都可重放。
-    if (attempt < 1) {
+    // 传输层失败（ECONNRESET / fetch failed / 超时）仅对只读调用重试一次，不对写操作盲目重放。
+    if (attempt < 1 && isRetryable(method, params) && (!timeoutMs || timeoutMs > 2000)) {
       await new Promise((r) => setTimeout(r, 800));
-      return rpc(method, params, attempt + 1);
+      return rpc(method, params, attempt + 1, { timeoutMs: timeoutMs ? Math.max(500, timeoutMs - 800) : null });
     }
-    throw e;
+    const err = e instanceof Error ? e : new Error(String(e));
+    err.transportUnknown = true;
+    throw err;
   }
   sid = res.headers.get("mcp-session-id") || sid;
-  const text = await res.text();
+  let text;
+  try {
+    text = await res.text();
+  } catch (e) {
+    const err = e instanceof Error ? e : new Error(String(e));
+    err.transportUnknown = true;
+    throw err;
+  }
   const m = text.match(/^data: (.*)$/m);
   const msg = JSON.parse(m ? m[1] : text);
   if (msg.error) throw new Error(`${method}: ${msg.error.message}`);
@@ -42,8 +78,8 @@ export async function connect(name) {
   await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name, version: "1" } });
 }
 
-export async function call(name, args) {
-  const r = await rpc("tools/call", { name, arguments: args });
+export async function call(name, args, opts = {}) {
+  const r = await rpc("tools/call", { name, arguments: args }, 0, opts);
   if (r.isError) throw new Error(`${name}: ${r.content?.[0]?.text ?? "error"}`);
   return r.structuredContent ?? JSON.parse(r.content[0].text);
 }

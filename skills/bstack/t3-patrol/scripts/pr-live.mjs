@@ -4,10 +4,14 @@
 // 输出的是判定事实，不是线索：最新 HEAD 及其时间、HEAD 上的最新结论、未解决行内意见数、检查状态。
 // 巡检直接据此判「审查在途 / 有未处理结论 / 已收敛」，只在字段缺失时才自己去宿主补查。
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
+import { pool } from "./t3-mcp.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const DEBUG = !!process.env.T3_PATROL_DEBUG;
 let AUDIT = { openHours: 12, reviewRounds: 5 };
@@ -191,26 +195,32 @@ async function forgejoLiveOf(repo, num, hint) {
   if (!auth) return null;
   const { base, token, pr } = auth;
   const headSha = pr.head?.sha ?? null;
-  const [reviewsRaw, comments, commit] = await Promise.all([
+  const [reviewsRaw, comments, commit, statuses] = await Promise.all([
     forgeAll(base, token, `/repos/${repo}/pulls/${num}/reviews`).catch(() => []),
     forgeAll(base, token, `/repos/${repo}/issues/${num}/comments`, 50).catch(() => []),
     headSha ? forgeApi(base, token, `/repos/${repo}/git/commits/${headSha}?stat=false&verification=false&files=false`).catch(() => null) : null,
+    // 审查服务常把结论写成 HEAD 上的提交状态（如「代码审查 success / pending」），与 reviews/comments 并发取。
+    headSha ? forgeAll(base, token, `/repos/${repo}/commits/${headSha}/statuses`).catch(() => []) : [],
   ]);
   const reviews = reviewsRaw.map(forgeReview);
   const sinceMs = Date.now() - 24 * 3600 * 1000;
   let inline24h = 0;
   let inlineP0P2 = 0;
   let latest = 0;
-  for (const r of reviews.filter((x) => x.comments && Date.parse(x.at ?? "") >= sinceMs).slice(-12)) {
-    const cs = (await forgeApi(base, token, `/repos/${repo}/pulls/${num}/reviews/${r.id}/comments`).catch(() => [])) ?? [];
-    inline24h += cs.length;
-    inlineP0P2 += cs.filter((c) => P02.test(c.body ?? "")).length;
+  const recentInlineReviews = reviews.filter((x) => x.comments && Date.parse(x.at ?? "") >= sinceMs).slice(-12);
+  const inlineLists = await pool(
+    recentInlineReviews,
+    3,
+    (r) => forgeApi(base, token, `/repos/${repo}/pulls/${num}/reviews/${r.id}/comments`).catch(() => []),
+  );
+  for (const cs of inlineLists) {
+    const arr = cs ?? [];
+    inline24h += arr.length;
+    inlineP0P2 += arr.filter((c) => P02.test(c.body ?? "")).length;
   }
   for (const r of reviews) latest = Math.max(latest, Date.parse(r.at ?? "") || 0);
   const lastComment = comments.at(-1);
   for (const c of comments) latest = Math.max(latest, Date.parse(c.created_at ?? "") || 0);
-  // 审查服务常把结论写成 HEAD 上的提交状态（如「代码审查 success / pending」），而不是 review：两者都要看。
-  const statuses = headSha ? await forgeAll(base, token, `/repos/${repo}/commits/${headSha}/statuses`).catch(() => []) : [];
   const checks = latestChecks(statuses.map((st) => ({ name: st.context, state: st.status, at: st.updated_at ?? st.created_at, desc: st.description })));
   const openHours = hoursSince(pr.created_at);
   const reviewRounds = roundOf([...reviews.map((r) => r.body), ...comments.map((c) => c.body)]);
@@ -236,7 +246,7 @@ async function forgejoLiveOf(repo, num, hint) {
 
 // ---- GitHub ----
 
-const gh = (args) => execFileSync("gh", args, { encoding: "utf8", timeout: 30000, maxBuffer: 64 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
+const gh = async (args) => (await execFileAsync("gh", args, { encoding: "utf8", timeout: 30000, maxBuffer: 64 * 1024 * 1024 })).stdout;
 const GH_JQ =
   "{createdAt, mergeStateStatus, headRefOid, headAt:(.commits|last|.committedDate)," +
   " reviews:[.reviews[]|{sha:.commit.oid, state, at:.submittedAt, by:.author.login, body}]," +
@@ -246,37 +256,41 @@ const GH_JQ =
 const THREADS_Q =
   "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(last:100){nodes{isResolved comments(first:1){nodes{body path author{login}}}}}}}}";
 
-function ghThreads(repo, num) {
+async function ghThreads(repo, num) {
   const [o, r] = repo.split("/");
-  const out = JSON.parse(gh(["api", "graphql", "-f", `query=${THREADS_Q}`, "-F", `o=${o}`, "-F", `r=${r}`, "-F", `n=${num}`]));
+  const out = JSON.parse(await gh(["api", "graphql", "-f", `query=${THREADS_Q}`, "-F", `o=${o}`, "-F", `r=${r}`, "-F", `n=${num}`]));
   return out.data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
 }
 
-function githubLiveOf(repo, num) {
-  const base = JSON.parse(
-    gh(["pr", "view", num, "--repo", repo, "--json", "createdAt,reviews,comments,statusCheckRollup,mergeStateStatus,headRefOid,commits", "--jq", GH_JQ]) || "{}",
-  );
+async function githubLiveOf(repo, num) {
+  const [baseRaw, totalRaw] = await Promise.all([
+    gh(["pr", "view", num, "--repo", repo, "--json", "createdAt,reviews,comments,statusCheckRollup,mergeStateStatus,headRefOid,commits", "--jq", GH_JQ]),
+    gh(["api", `repos/${repo}/pulls/${num}`, "--jq", ".review_comments"]).catch(() => null),
+  ]);
+  const base = JSON.parse(baseRaw || "{}");
   // 行内意见单独走 API：review 的 body 不包含行内意见。只翻最后几页（关心的是 24h 内），
   // 一页全部早于窗口就停；统计在 gh 端用 jq 做完，避免大输出撑爆缓冲区（曾因 ENOBUFS 静默丢统计）。
   let inline24h = null;
   let inlineP0P2 = null;
-  try {
-    const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
-    const total = Number(gh(["api", `repos/${repo}/pulls/${num}`, "--jq", ".review_comments"]).trim()) || 0;
-    const lastPage = Math.max(1, Math.ceil(total / 100));
-    const pageJq = `{n:length, oldest:(.[0].created_at), n24:([.[]|select(.created_at > "${since}")]|length), p0p2:([.[]|select(.created_at > "${since}")|select((.body // "")|test("\\\\bP[0-2]\\\\b"))]|length)}`;
-    let n24 = 0;
-    let p0p2 = 0;
-    for (let page = lastPage; page > Math.max(0, lastPage - 5); page--) {
-      const r = JSON.parse(gh(["api", `repos/${repo}/pulls/${num}/comments?per_page=100&page=${page}`, "--jq", pageJq]) || "{}");
-      n24 += r.n24 ?? 0;
-      p0p2 += r.p0p2 ?? 0;
-      if (!r.n || (r.oldest && r.oldest <= since)) break;
+  if (totalRaw !== null) {
+    try {
+      const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+      const total = Number(totalRaw.trim()) || 0;
+      const lastPage = Math.max(1, Math.ceil(total / 100));
+      const pageJq = `{n:length, oldest:(.[0].created_at), n24:([.[]|select(.created_at > "${since}")]|length), p0p2:([.[]|select(.created_at > "${since}")|select((.body // "")|test("\\\\bP[0-2]\\\\b"))]|length)}`;
+      let n24 = 0;
+      let p0p2 = 0;
+      for (let page = lastPage; page > Math.max(0, lastPage - 5); page--) {
+        const r = JSON.parse((await gh(["api", `repos/${repo}/pulls/${num}/comments?per_page=100&page=${page}`, "--jq", pageJq])) || "{}");
+        n24 += r.n24 ?? 0;
+        p0p2 += r.p0p2 ?? 0;
+        if (!r.n || (r.oldest && r.oldest <= since)) break;
+      }
+      inline24h = n24;
+      inlineP0P2 = p0p2;
+    } catch (e) {
+      if (DEBUG) console.error("inline stats failed", repo, num, String(e.message ?? e).slice(0, 300));
     }
-    inline24h = n24;
-    inlineP0P2 = p0p2;
-  } catch (e) {
-    if (DEBUG) console.error("inline stats failed", repo, num, String(e.message ?? e).slice(0, 300));
   }
   const reviews = base.reviews ?? [];
   const openHours = hoursSince(base.createdAt);
@@ -312,9 +326,6 @@ const liveCache = new Map();
 export async function prLiveOf(pr, hint) {
   const m = parseTag(pr);
   if (!m) return null;
-  const key = `${m[1]}#${m[2]}`;
-  if (liveCache.has(key)) return liveCache.get(key);
-  let out = null;
   // PR URL 已表明是 GitHub 以外的宿主时不先试 gh：每个 Forgejo PR 都白等一次 gh 失败。
   const host = (() => {
     try {
@@ -323,16 +334,28 @@ export async function prLiveOf(pr, hint) {
       return null;
     }
   })();
-  if (!host || host === "github.com") {
-    try {
-      out = githubLiveOf(m[1], m[2]);
-    } catch (e) {
-      if (DEBUG) console.error("gh pr view failed", key, String(e.message ?? e).slice(0, 200));
+  // 按宿主＋仓库＋编号缓存进行中的 Promise，既避免并发重复请求也避免不同宿主串缓存。
+  const key = `${host ?? "auto"}:${m[1]}#${m[2]}`;
+  if (liveCache.has(key)) return liveCache.get(key);
+  const p = (async () => {
+    let out = null;
+    if (!host || host === "github.com") {
+      try {
+        out = await githubLiveOf(m[1], m[2]);
+      } catch (e) {
+        if (DEBUG) console.error("gh pr view failed", key, String(e.message ?? e).slice(0, 200));
+      }
     }
+    out ??= (await forgejoLiveOf(m[1], m[2], hint).catch(() => null)) ?? { repo: m[1], num: Number(m[2]), unavailable: true };
+    return out;
+  })();
+  liveCache.set(key, p);
+  try {
+    return await p;
+  } catch (e) {
+    liveCache.delete(key);
+    throw e;
   }
-  out ??= (await forgejoLiveOf(m[1], m[2], hint).catch(() => null)) ?? { repo: m[1], num: Number(m[2]), unavailable: true };
-  liveCache.set(key, out);
-  return out;
 }
 
 // 补读用：最近一次 review 的正文与行内意见、HEAD 检查、PR 描述与最近评论，供 M9 / 收尾判定引用出处。
@@ -345,11 +368,11 @@ export async function prDetailOf(pr, hint, { chars = 600, comments = 5 } = {}) {
   if (!live || live.unavailable) return { ...(live ?? {}), detail: null };
   const short = (r) => ({ sha: r.sha?.slice(0, 10) ?? null, onHead: Boolean(r.sha && live.head && r.sha.startsWith(live.head)), state: r.state, at: r.at, by: r.by, body: clip(r.body, chars) });
   if (live.host === "github.com") {
-    const d = JSON.parse(gh(["pr", "view", num, "--repo", repo, "--json", "reviews,comments,body", "--jq", "{body, reviews:[.reviews[]|{sha:.commit.oid,state,at:.submittedAt,by:.author.login,body}], comments:[.comments[]|{at:.createdAt,by:.author.login,body}]}"]));
-    let threads = [];
-    try {
-      threads = ghThreads(repo, num);
-    } catch {}
+    const [dRaw, threads] = await Promise.all([
+      gh(["pr", "view", num, "--repo", repo, "--json", "reviews,comments,body", "--jq", "{body, reviews:[.reviews[]|{sha:.commit.oid,state,at:.submittedAt,by:.author.login,body}], comments:[.comments[]|{at:.createdAt,by:.author.login,body}]}"]),
+      ghThreads(repo, num).catch(() => []),
+    ]);
+    const d = JSON.parse(dRaw);
     const last = d.reviews.at(-1);
     return {
       ...live,
@@ -364,12 +387,15 @@ export async function prDetailOf(pr, hint, { chars = 600, comments = 5 } = {}) {
   const auth = await forgeAuth(repo, num, hint ?? live.host);
   if (!auth) return { ...live, detail: null };
   const { base, token, pr: raw } = auth;
-  const reviews = (await forgeAll(base, token, `/repos/${repo}/pulls/${num}/reviews`)).map(forgeReview).filter((r) => r.at);
+  const [reviewsRaw, cmts] = await Promise.all([
+    forgeAll(base, token, `/repos/${repo}/pulls/${num}/reviews`),
+    forgeAll(base, token, `/repos/${repo}/issues/${num}/comments`, 50),
+  ]);
+  const reviews = reviewsRaw.map(forgeReview).filter((r) => r.at);
   const last = reviews.at(-1);
   const inline = last?.comments
     ? ((await forgeApi(base, token, `/repos/${repo}/pulls/${num}/reviews/${last.id}/comments`).catch(() => [])) ?? []).map((c) => ({ path: c.path, line: c.position ?? c.original_position, body: clip(c.body, chars) }))
     : [];
-  const cmts = await forgeAll(base, token, `/repos/${repo}/issues/${num}/comments`, 50);
   return {
     ...live,
     detail: {

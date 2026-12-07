@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { parseArgs, threadInputs } from "./patrol-evidence.mjs";
+import { deviceCheckFromActivity, deviceCheckLocal, parseArgs, threadInputs } from "./patrol-evidence.mjs";
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "patrol-input-"));
@@ -83,4 +83,56 @@ test("批量调用逐条执行，坏条目单独失败，结果可直接作补�
   assert.deepEqual(JSON.parse(batchOut).calls.map((c) => c.ok), [true, false, false]);
   assert.equal(threadInputs(JSON.parse(batchOut))[0].threadId, "active");
   assert.equal(threadInputs(JSON.parse(batchOut))[0].environmentId, "e");
+});
+
+test("设备锁核查：仅完整、无过滤、目标自身的 device_list open=[] 且后续无新 device_open 才通过", async (t) => {
+  assert.equal(parseArgs(["--thread", "t1@e1", "--devices"]).devices, true);
+  const ok = deviceCheckFromActivity([
+    { position: 1, sourceThreadId: "t1", type: "dynamic_tool", status: "completed", title: "device_open", text: '{"toolName":"device_open","input":{"hostId":"a"}}' },
+    { position: 2, sourceThreadId: "t1", type: "dynamic_tool", status: "completed", title: "device_list", updatedAt: "2026-12-07T10:00:00Z", text: '{"toolName":"device_list","input":{},"output":{"open":[]}}' },
+  ], { readToTail: true, threadId: "t1" });
+  assert.equal(ok.verified, true);
+  assert.match(ok.evidenceRef, /pos 2.*open=\[\]/);
+  // 带 hostId 过滤的 device_list 不得放行
+  assert.equal(deviceCheckFromActivity([
+    { position: 2, sourceThreadId: "t1", type: "dynamic_tool", status: "completed", title: "device_list", text: '{"toolName":"device_list","input":{"hostId":"host-b"},"output":{"open":[]}}' },
+  ], { readToTail: true, threadId: "t1" }).verified, false, "按 hostId 过滤的回读不得放行");
+  // 截断文本不得放行
+  assert.equal(deviceCheckFromActivity([
+    { position: 2, sourceThreadId: "t1", type: "dynamic_tool", status: "completed", title: "device_list", textTruncated: true, text: '{"toolName":"device_list","input":{},"output":{"open":[]}}' },
+  ], { readToTail: true, threadId: "t1" }).verified, false, "截断回读不得放行");
+  // 继承自父线程的 device_list 不得冒充目标自身回读
+  assert.equal(deviceCheckFromActivity([
+    { position: 2, sourceThreadId: "parent-thread", type: "dynamic_tool", status: "completed", title: "device_list", text: '{"toolName":"device_list","input":{},"output":{"open":[]}}' },
+  ], { readToTail: true, threadId: "t1" }).verified, false, "父线程继承项不得放行");
+  assert.equal(deviceCheckFromActivity([
+    { position: 2, sourceThreadId: "t1", type: "dynamic_tool", status: "completed", title: "device_list", text: '{"toolName":"device_list","input":{},"output":{"open":[]}}' },
+  ], { readToTail: false, threadId: "t1" }).verified, false, "未读到尾部不得放行");
+  assert.equal(deviceCheckFromActivity([
+    { position: 2, sourceThreadId: "t1", type: "dynamic_tool", status: "completed", title: "device_list", text: '{"toolName":"device_list","input":{},"output":{"open":[]}}' },
+    { position: 3, sourceThreadId: "t1", type: "dynamic_tool", status: "completed", title: "device_open", text: '{"toolName":"device_open","input":{}}' },
+  ], { readToTail: true, threadId: "t1" }).verified, false, "回读后又打开设备不得放行");
+  assert.equal(deviceCheckFromActivity([], { readToTail: true, threadId: "t1" }).verified, false, "无 device_list 回读不得自动放行");
+
+  const sqlite = await import("node:sqlite").catch(() => null);
+  if (sqlite?.DatabaseSync) {
+    const dir = mkdtempSync(join(tmpdir(), "device-db-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "statev2.sqlite");
+    const db = new sqlite.DatabaseSync(dbPath);
+    db.exec(`CREATE TABLE orchestration_v2_projection_turn_items (
+      thread_id TEXT, ordinal INTEGER, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT
+    );`);
+    const ins = db.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?, ?)");
+    ins.run("t-ok", 1, "dynamic_tool", "completed", "2026-12-07T10:00:00Z", JSON.stringify({ toolName: "mcp__t3-code__device_list", input: {}, output: { content: [{ type: "text", text: JSON.stringify({ open: [] }) }] } }));
+    ins.run("t-filtered", 1, "dynamic_tool", "completed", "2026-12-07T10:00:00Z", JSON.stringify({ toolName: "mcp__t3-code__device_list", input: { hostId: "only-one" }, output: { open: [] } }));
+    ins.run("t-none", 1, "command_execution", "completed", "2026-12-07T10:00:00Z", JSON.stringify({ input: "echo hi" }));
+    ins.run("t-reopen", 1, "dynamic_tool", "completed", "2026-12-07T10:00:00Z", JSON.stringify({ toolName: "device_list", input: {}, output: { open: [] } }));
+    ins.run("t-reopen", 2, "dynamic_tool", "completed", "2026-12-07T10:01:00Z", JSON.stringify({ toolName: "device_open", input: {}, output: {} }));
+    db.close();
+    assert.equal((await deviceCheckLocal("t-ok", { dbPath })).verified, true);
+    assert.equal((await deviceCheckLocal("t-filtered", { dbPath })).verified, false);
+    assert.equal((await deviceCheckLocal("t-none", { dbPath })).verified, false);
+    assert.equal((await deviceCheckLocal("t-reopen", { dbPath })).verified, false);
+  }
 });

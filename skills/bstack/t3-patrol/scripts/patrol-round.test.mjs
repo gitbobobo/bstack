@@ -4,6 +4,7 @@ import { runCalls } from "./patrol-batch.mjs";
 import { judgeBatches, judgeInput, mergeDecisions, packOf, reportOf, reviewLine, settleGuard } from "./patrol-round.mjs";
 
 const modelSelection = { instanceId: "pi", model: "cliproxyapi/deepseek-v4.1-flash", options: { thinking: "medium" } };
+const subagentModelSelection = { instanceId: "pi", model: "cliproxyapi/deepseek-v4.1-flash", options: { thinking: "low" } };
 const cand = (id, triage, extra = {}) => ({ id, link: `<${id}>`, title: `T${id}`, triage, triageReasons: [], ...extra });
 const snap = (extra = {}) => ({
   generatedAt: "2026-11-02T00:00:00Z", lastRound: null, triage: { full: false, since: "x" },
@@ -27,8 +28,12 @@ test("本轮及上轮额度失败不改变决策包或研判输入的固定模�
   const batches = judgeBatches(s);
   const pack = packOf(s, { dir: "/d", batches });
   assert.deepEqual(pack.modelSelection, modelSelection);
+  assert.deepEqual(pack.subagentModelSelection, subagentModelSelection);
   assert.equal(pack.tier, undefined);
-  assert.deepEqual(judgeInput(s, batches[0], { out: "/o.json" }).modelSelection, modelSelection);
+  const input = judgeInput(s, batches[0], { out: "/o.json" });
+  assert.deepEqual(input.modelSelection, modelSelection);
+  assert.ok(Array.isArray(input.context.environments));
+  assert.ok(Array.isArray(input.context.openThreads));
 });
 
 test("研判分批：有事、静默线程的命名、过滤外失败、孤立待交接都进批次，按环境与批量切分", () => {
@@ -82,6 +87,21 @@ test("报告骨架：按环境列研判与回读、静默合一行、派活结�
   assert.match(md, /### 需要你决定\n- <4>：选 A 或 B/);
   assert.match(md, /### 阻塞\n- <5>：quota/);
   assert.match(md, /派活模型：cliproxyapi\/deepseek-v4\.1-flash（medium）/);
+  // 被分诊压住的待交接 needsUser 从最新台账呈报（不从已过期的开局快照补报），且不与 decisions 重复。
+  const mdWithHandoffAsk = reportOf(snap({
+    pendingHandoffs: [
+      { sourceEnvironmentId: "e1", sourceThreadId: "4", sourceLink: "<4>", needsUser: "重复项" },
+      { sourceEnvironmentId: "e1", sourceThreadId: "9", sourceLink: "<9>", needsUser: "旧快照已清除的授权" },
+    ],
+  }), decisions, {
+    pendingHandoffs: [
+      { sourceEnvironmentId: "e1", sourceThreadId: "4", sourceLink: "<4>", needsUser: "重复项" },
+      { sourceEnvironmentId: "e1", sourceThreadId: "8", sourceLink: "<8>", needsUser: "需确认发布窗口" },
+    ],
+  });
+  assert.match(mdWithHandoffAsk, /- <8>：需确认发布窗口/);
+  assert.ok(!mdWithHandoffAsk.includes("重复项"));
+  assert.ok(!mdWithHandoffAsk.includes("旧快照已清除的授权"));
 });
 
 test("#417：待发消息展示收结措辞；提示词已交付但下一段未接手时拦截 settle", () => {

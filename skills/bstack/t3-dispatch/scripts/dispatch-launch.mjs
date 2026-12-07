@@ -79,14 +79,27 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const FAILED = new Set(["failed", "interrupted", "cancelled"]);
 const READY = new Set(["starting", "running", "completed"]);
 
-// 各可达环境里该仓库的项目，按仓库缓存。
+// 各可达环境里该仓库的项目，按仓库缓存；跨环境并发拉取。
 const scopeCache = new Map();
-async function scopesOf(repo) {
+async function scopesOf(repo, { capacity = null } = {}) {
+  // 仅当快照里全部可达环境均无 error/projectsError 且带完整 projects 时才复用，避免漏查故障环境导致重复派活。
+  if (
+    capacity?.environments?.length
+    && capacity.environments.every((e) => !e.error && !e.capacity?.projectsError && Array.isArray(e.projects))
+  ) {
+    const fromCap = [];
+    for (const e of capacity.environments) {
+      for (const p of e.projects) {
+        if (p.canonicalKey?.toLowerCase() === repo) fromCap.push({ environmentId: e.environmentId, projectId: p.id });
+      }
+    }
+    if (fromCap.length) return fromCap;
+  }
   if (scopeCache.has(repo)) return scopeCache.get(repo);
   const links = await call("t3_environment_links", {});
   const envs = [null, ...(links.links ?? []).filter((x) => x.status === "reachable").map((x) => x.environmentId)];
-  const scopes = [];
-  for (const environmentId of envs) {
+  const perEnv = await Promise.all(envs.map(async (environmentId) => {
+    const found = [];
     const seen = new Set();
     let cursor = 0;
     for (;;) {
@@ -95,24 +108,27 @@ async function scopesOf(repo) {
       const r = await call("t3_project_list", { limit: 100, cursor, ...(environmentId ? { environmentId } : {}) }).catch((e) => {
         throw new Error(`项目清单读取失败：${environmentId ?? links.environmentId}，${e.message}；未缓存目录`);
       });
-      for (const p of r.projects ?? []) if (p.repositoryIdentity?.canonicalKey?.toLowerCase() === repo) scopes.push({ environmentId: environmentId ?? links.environmentId, projectId: p.id });
+      for (const p of r.projects ?? []) if (p.repositoryIdentity?.canonicalKey?.toLowerCase() === repo) found.push({ environmentId: environmentId ?? links.environmentId, projectId: p.id });
       if (r.nextCursor == null) break;
       cursor = r.nextCursor;
     }
-  }
+    return found;
+  }));
+  const scopes = perEnv.flat();
   scopeCache.set(repo, scopes);
   return scopes;
 }
 
 // 只认标题或任务书命中：代理在别的线程里顺口提到这个编号不算在做它。
-export async function openThreadFor(ref, repo) {
-  return findOpenThread(ref, await scopesOf(repo), call);
+export async function openThreadFor(ref, repo, opts = {}) {
+  return findOpenThread(ref, await scopesOf(repo, opts), call);
 }
 
-const READBACK_STEP_MS = Number(process.env.T3_DISPATCH_READBACK_STEP_MS ?? 10000);
+const CUSTOM_READBACK_STEP = process.env.T3_DISPATCH_READBACK_STEP_MS !== undefined ? Number(process.env.T3_DISPATCH_READBACK_STEP_MS) : null;
+const READBACK_BACKOFF = [1500, 2500, 4000, 5000];
 const READBACK_MAX_MS = Number(process.env.T3_DISPATCH_READBACK_MAX_MS ?? 90000);
 
-export async function launchOne(l, config, dir) {
+export async function launchOne(l, config, dir, { capacity = null, prefetchedIssue = null } = {}) {
   const repoCfg = config.repos.find((r) => r.repo === l.repo.toLowerCase());
   const out = { title: l.title, ids: l.ids, claimed: [], environmentId: l.environmentId };
   const releaseAll = () => {
@@ -125,13 +141,15 @@ export async function launchOne(l, config, dir) {
       }
     }
   };
+  let issue = prefetchedIssue;
   try {
-    const scopes = await scopesOf(l.repo.toLowerCase());
+    const scopes = await scopesOf(l.repo.toLowerCase(), { capacity });
     if (!scopes.some((s) => s.environmentId === l.environmentId && s.projectId === l.projectId)) {
       return { ...out, error: `目标项目身份未确认：${l.environmentId}/${l.projectId} 不属于仓库 ${l.repo}，或项目清单不可达；未认领、未建线` };
     }
-    const ref = run("show", { repo: l.repo, id: l.ids[0] }).ref;
-    const dup = ref && (await openThreadFor(ref, l.repo.toLowerCase()));
+    issue ??= run("show", { repo: l.repo, id: l.ids[0] });
+    const ref = issue.ref;
+    const dup = ref && (await findOpenThread(ref, scopes, call));
     if (dup) return { ...out, duplicate: { title: dup.title, link: dup.link, threadId: dup.threadId, environmentId: dup.environmentId }, error: `${ref} 回读确认未结线程「${dup.title}」，认领前须按查重规则复核任务范围` };
   } catch (e) {
     return { ...out, error: `查重失败：${e.message}` };
@@ -148,10 +166,11 @@ export async function launchOne(l, config, dir) {
     }
   }
   let threadId;
+  const clientRequestId = `t3-dispatch-${l.ids[0]}-${at}`;
   try {
     const reasonFile = join(dir, `${l.ids[0]}.txt`);
     writeFileSync(reasonFile, l.reason, "utf8");
-    const { message } = run("render", { repo: l.repo, id: l.ids[0], "reason-file": reasonFile });
+    const { message } = run("render", { repo: l.repo, id: l.ids[0], "reason-file": reasonFile, ...(issue ? { issue } : {}) });
     const r = await call("t3_thread_launch", {
       environmentId: l.environmentId,
       projectId: l.projectId,
@@ -160,19 +179,26 @@ export async function launchOne(l, config, dir) {
       runtimeMode: config.runtimeMode,
       workspaceStrategy: { type: "worktree", baseRef: repoCfg.baseRef ?? "main", startFromOrigin: true },
       message,
-      clientRequestId: `t3-dispatch-${l.ids[0]}-${at}`,
+      clientRequestId,
     });
     threadId = r.threadId;
     out.threadId = threadId;
     out.link = r.link;
   } catch (e) {
+    if (e?.transportUnknown) {
+      // 传输层响应丢失时服务端可能已创建线程：不释放认领、不自动重放，保留 clientRequestId 供按编号查重对账。
+      out.error = `建线程响应丢失（结果未知，已保留认领，clientRequestId=${clientRequestId}）：${e.message}`;
+      return out;
+    }
     out.error = `建线程失败：${e.message}`;
     releaseAll();
     return out;
   }
   for (const id of out.claimed) run("record", { repo: l.repo, id, env: l.environmentId, thread: threadId });
-  for (let waited = 0; ; waited += READBACK_STEP_MS) {
-    const h = await call("t3_thread_read", { environmentId: l.environmentId, threadId, limit: 1, maxCharsPerItem: 1 }).catch(() => null);
+  const deadline = Date.now() + READBACK_MAX_MS;
+  for (let attempt = 0; ; attempt++) {
+    const budget = Math.max(1000, Math.min(15000, deadline - Date.now()));
+    const h = await call("t3_thread_read", { environmentId: l.environmentId, threadId, limit: 1, maxCharsPerItem: 1 }, { timeoutMs: budget }).catch(() => null);
     out.status = h?.recentRuns?.[0]?.status ?? h?.thread?.status ?? null;
     out.worktreePath = h?.thread?.worktreePath ?? null;
     if (out.worktreePath && READY.has(out.status)) return out;
@@ -181,8 +207,10 @@ export async function launchOne(l, config, dir) {
       releaseAll();
       return out;
     }
-    if (waited >= READBACK_MAX_MS) break;
-    await sleep(READBACK_STEP_MS);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const step = CUSTOM_READBACK_STEP ?? READBACK_BACKOFF[Math.min(attempt, READBACK_BACKOFF.length - 1)];
+    await sleep(Math.min(step, remaining));
   }
   out.pending = `${READBACK_MAX_MS / 1000} 秒后仍是 ${out.status ?? "未知"}，工作树还在准备；认领与台账保留，下一轮巡检核对`;
   return out;

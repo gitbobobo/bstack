@@ -155,3 +155,33 @@ test("已合并未收结受复查时间压住；复查到期只在两轮之间�
   assert.deepEqual(triageOf(quiet, { since: ago(20), thresholds, now: NOW, hold: due }).triageReasons, ["复查到期：来源回报可回收"]);
   assert.equal(triageOf(quiet, { since: ago(2), thresholds, now: NOW, hold: due }).triage, "quiet", "上一轮已经过了复查时间，不再重复叫醒");
 });
+
+test("在跑线程优先按实质活动时间 lastActivityAt 判沉默，避免活跃干活被误报", () => {
+  const activeCmd = { status: "running", recentToolCalls: 20, distinctRecentCommands: 10, minutesSinceLastMessage: 120, lastActivityAt: NOW - 5 * 60000 };
+  assert.equal(tri(activeCmd).triage, "quiet");
+  const trulySilent = { ...activeCmd, lastActivityAt: NOW - 61 * 60000 };
+  assert.deepEqual(tri(trulySilent).triageReasons, ["消息沉默"]);
+  const unknownTail = { status: "running", recentToolCalls: 20, distinctRecentCommands: 10, minutesSinceLastMessage: 90 };
+  assert.deepEqual(tri(unknownTail).triageReasons, ["消息沉默"], "缺 lastActivityAt 时回退消息沉默");
+});
+
+test("待交接精细分诊：就绪待建线/等待中可压制，目标进展/异常/目标池空出立即叫醒", () => {
+  const hold = { kind: "handoff", waitFor: "等空位或接手", recheckAt: new Date(NOW + 120 * 60000).toISOString() };
+  const base = { status: "completed", lastMsgAt: ago(120), lastRunEndedAt: ago(120), prs: ["o/r#1:merged"] };
+  // 已写 launch 等待 dispatch-queue 自动建线：有 hold 时静默
+  const queued = { ...base, pendingHandoff: { targetEnvironmentId: "pc", launch: { projectId: "p", title: "t", message: "m" } } };
+  assert.equal(triageOf(queued, { since, thresholds, now: NOW, hold }).triage, "quiet");
+  // 等用户决定：有 hold 时静默（由报告直接呈报 needsUser）
+  const ask = { ...base, pendingHandoff: { targetEnvironmentId: "pc", needsUser: "生产授权" } };
+  assert.equal(triageOf(ask, { since, thresholds, now: NOW, hold }).triage, "quiet");
+  // 未写 launch 的阻塞交接：目标池未空出时压制，目标仓库池空出时立即叫醒
+  const blocked = { ...base, pendingHandoff: { targetEnvironmentId: "pc", blocker: "池满" } };
+  assert.equal(triageOf(blocked, { since, thresholds, now: NOW, hold }).triage, "quiet");
+  assert.deepEqual(triageOf({ ...blocked, handoffTargetPoolReady: true }, { since, thresholds, now: NOW, hold }).triageReasons, ["交接目标池有空位"]);
+  // 已建线：刚启动无实质工作时压制；出现工作活动、失败或排队超时立即叫醒
+  const launched = { ...base, pendingHandoff: { targetEnvironmentId: "pc", launchedThreadLink: "t3-thread://v2/pc/t2" } };
+  assert.equal(triageOf({ ...launched, handoffTarget: { status: "running", hasWorkActivity: false } }, { since, thresholds, now: NOW, hold }).triage, "quiet");
+  assert.deepEqual(triageOf({ ...launched, handoffTarget: { status: "running", hasWorkActivity: true } }, { since, thresholds, now: NOW, hold }).triageReasons, ["交接目标已有进展"]);
+  assert.deepEqual(triageOf({ ...launched, handoffTarget: { status: "failed", hasWorkActivity: false } }, { since, thresholds, now: NOW, hold }).triageReasons, ["交接目标异常"]);
+  assert.deepEqual(triageOf({ ...launched, handoffTarget: { status: "queued", queuedSince: ago(45), hasWorkActivity: false } }, { since, thresholds, now: NOW, hold }).triageReasons, ["交接目标排队超时"]);
+});

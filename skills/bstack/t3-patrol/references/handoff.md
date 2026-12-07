@@ -51,6 +51,6 @@
 
 每条待 settle 的线程都适用，包括无 PR、无工作树、交接已接手和恢复后要收结的旧线程。
 
-1. 按目标线程所属 `environmentId` 和 `threadId` 核当前设备会话或租约。只采信能对应到目标线程的状态，例如目标线程 `device_list` 的 `open` 回读，且回读后没有新的设备占用。巡检线程的 `device_list` 只列自己的会话。
+1. 先看研判输入预取的 `deviceCheck`（或跑一次 `patrol-evidence.mjs --thread <id>@<env> --devices`）。只采信能对应到目标线程的状态：目标线程成功执行 `device_list` 且 `open: []`，回读后无新的或在途 `device_open`。巡检线程的 `device_list` 只列自己的会话；严禁对 `statev2.sqlite` 做 `LIKE '%...%'` 模糊扫描。
 2. 有占用或拿不到当前状态时，把 `settle` 调用替换为发给目标线程的 `【巡检】` 消息，主动作原为 `settle` 时改成 `send`。请目标线程执行 `device_list`，按 `hostId`、`deviceId` 用 `device_close` 关闭自己持有的会话（Simlock 和 EAS Simulator 用 `shutdown: true` 归还租约或结束云会话），再执行 `device_list` 并回报 `open` 及释放失败项。`waitFor` 写「目标线程设备锁已释放」，按本轮巡检间隔设 `recheckMinutes`。
 3. 回读目标线程的设备状态或工具结果，确认它已无设备会话和待释放租约，再执行 `settle`。释放消息已发送或 run 已启动时继续保留线程。复核仍有占用或无法验证时，记录设备、错误及恢复条件，按研判的幂等与升级规则处理。

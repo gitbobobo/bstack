@@ -70,11 +70,16 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
       continue;
     }
     if (h.launch && hit.slot.free - hit.slot.used > 0) {
+      if (h.launch.projectId !== hit.projectId) {
+        handoffPlan.push({ handoff: h, target, blocked: `交接 launch.projectId（${h.launch.projectId}）与目标仓库项目（${hit.projectId}）不一致` });
+        continue;
+      }
       hit.slot.used++;
       handoffPlan.push({ handoff: h, target, slot: hit.slot });
     } else handoffPlan.push({ handoff: h, target, blocked: h.launch ? `${hit.slot.alias}/${hit.slot.pool} 没有空位` : h.blocker || "未写 launch：研判确认可执行后补" });
   }
-  const active = new Set(summary.active.map((e) => e.id));
+  // 已派出与「已认领待对账（pending）」的条目均不再次出队，避免响应丢失留下的认领在下一轮被误判已消费删库。
+  const active = new Set([...summary.active.map((e) => e.id), ...summary.pending.map((e) => e.id)]);
   const queues = config.repos.map((r) => {
     const allowed = r.devices?.length ? new Set(r.devices) : null;
     return { repo: r.repo, allowed, entries: stockOf(pool.repos?.[r.repo] ?? [], { now, maxAgeHours: config.stock?.maxAgeHours }).filter((e) => !active.has(e.id)) };
@@ -213,9 +218,13 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
     const capacity = JSON.parse(readFileSync(file, "utf8"));
     const environments = loadEnvironments().environments;
     const state = loadState();
+    const showCache = new Map();
     const check = (entry, repo) => {
-      try { return freshnessOf(entry, run("show", { repo, id: entry.id }), config.repos.find((r) => r.repo === repo)); }
-      catch (e) { return { error: `来源复核失败：${e.message}` }; }
+      try {
+        const issue = run("show", { repo, id: entry.id });
+        showCache.set(`${repo}#${entry.id}`, issue);
+        return freshnessOf(entry, issue, config.repos.find((r) => r.repo === repo));
+      } catch (e) { return { error: `来源复核失败：${e.message}` }; }
     };
     const plan = queuePlan({ capacity, config, environments, pool: readPool().state, ledger: readLedger(), handoffs: state.pendingHandoffs, check });
     const out = { budget: plan.budget, dryRun, modelSelection, handoffs: [], launched: [], dropped: plan.dropped, recheck: plan.recheck };
@@ -245,7 +254,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
       try {
         const cfg = launchConfigFor({ modelSelection }, config);
         for (const p of launches) {
-          const result = await launchOne(launchOf(p), cfg, dir);
+          const result = await launchOne(launchOf(p), cfg, dir, { capacity, prefetchedIssue: showCache.get(`${p.repo}#${p.entry.id}`) ?? null });
           out.launched.push({ device: p.alias, ref: p.entry.ref, ...result });
           if (!result.threadId) {
             p.slot.used--;

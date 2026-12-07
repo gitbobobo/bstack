@@ -184,8 +184,9 @@ test("补货切片只含本仓库：缺口、设备、相关台账与写池命�
   const ledger = [{ at: new Date().toISOString(), event: "launched", repo: MUS, id: "a" }, { at: new Date().toISOString(), event: "launched", repo: TMA, id: "b" }];
   const capacity = { environments: [env("e-pc", [1, 1], { openThreads: [{ title: "GH-360 下载目录", id: "t1" }] })] };
   const plan = buildPlan({ capacity, config, environments, ledger, listOf: () => ({ candidates: [cand("INT-1", "播放失败")], skipped: [] }) });
-  const brief = repoBriefOf(plan, MUS, { capacity, ledger, scripts: "/s" });
+  const brief = repoBriefOf(plan, MUS, { capacity, ledger, scripts: "/s", poolRevision: "rev-1", candidatePool: { [MUS]: [saved(cand("INT-1", "播放失败"))] } });
   assert.deepEqual([brief.need, brief.target, brief.stock, brief.devices], [3, 3, 0, ["pc"]]);
+  assert.equal(brief.poolRevision, "rev-1");
   assert.deepEqual(brief.ledger.active.map((e) => e.id), ["a"]);
   assert.equal(brief.openThreads[0].title, "GH-360 下载目录");
   assert.match(brief.commands.apply, /candidate-pool\.mjs apply --repo /);

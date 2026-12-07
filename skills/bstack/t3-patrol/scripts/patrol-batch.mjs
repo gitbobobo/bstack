@@ -12,7 +12,7 @@
 
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { call, connect, hasSession, NO_SESSION } from "./t3-mcp.mjs";
+import { call, connect, hasSession, NO_SESSION, pool } from "./t3-mcp.mjs";
 
 import { managedKeys, threadKey } from "./patrol-state.mjs";
 
@@ -25,30 +25,36 @@ export function brief(v) {
 }
 
 export async function watchAll(snap) {
-  const out = [];
   const managed = managedKeys();
+  const tasks = [];
   for (const env of snap.environments ?? []) {
     for (const t of env.needsWatchThreads ?? []) {
-      if (!managed.has(threadKey(env.environmentId, t.id))) continue;
-      const scope = { environmentId: env.environmentId, threadId: t.id };
-      const before = await call("list_thread_pull_requests", scope).catch(() => null);
-      for (const url of t.urls ?? []) {
-        const pr = before?.pullRequests?.find((p) => p.url === url);
-        if (pr && pr.state !== "open") {
-          out.push({ ...scope, url, skipped: `PR 已 ${pr.state}` });
-          continue;
-        }
-        try {
-          out.push({ ...scope, url, result: brief(await call("watch_pull_request", { ...scope, url })) });
-        } catch (e) {
-          out.push({ ...scope, url, error: String(e.message ?? e) });
-        }
-      }
-      const after = await call("list_thread_pull_requests", scope).catch(() => null);
-      for (const w of out.filter((x) => x.threadId === t.id && !x.skipped)) w.watching = after?.pullRequests?.find((p) => p.url === w.url)?.watching ?? null;
+      if (managed.has(threadKey(env.environmentId, t.id))) tasks.push({ env, t });
     }
   }
-  return out;
+  const perThread = await pool(tasks, 4, async ({ env, t }) => {
+    const scope = { environmentId: env.environmentId, threadId: t.id };
+    const out = [];
+    const before = await call("list_thread_pull_requests", scope).catch(() => null);
+    for (const url of t.urls ?? []) {
+      const pr = before?.pullRequests?.find((p) => p.url === url);
+      if (pr && pr.state !== "open") {
+        out.push({ ...scope, url, skipped: `PR 已 ${pr.state}` });
+        continue;
+      }
+      try {
+        out.push({ ...scope, url, result: brief(await call("watch_pull_request", { ...scope, url })) });
+      } catch (e) {
+        out.push({ ...scope, url, error: String(e.message ?? e) });
+      }
+    }
+    if (out.some((x) => !x.skipped)) {
+      const after = await call("list_thread_pull_requests", scope).catch(() => null);
+      for (const w of out.filter((x) => !x.skipped)) w.watching = after?.pullRequests?.find((p) => p.url === w.url)?.watching ?? null;
+    }
+    return out;
+  });
+  return perThread.flat();
 }
 
 export const isSettle = (c) => c?.tool === "t3_thread_organize" && c.args?.action === "settle";

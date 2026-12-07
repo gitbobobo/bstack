@@ -20,37 +20,14 @@ import { loadState, managedThreadsOf, threadKey } from "./patrol-state.mjs";
 import { inspectMaintenance } from "./patrol-maintenance.mjs";
 import { bgKillsOf, fullRoundOf, triageOf, WAIT_MARK } from "./patrol-triage.mjs";
 
-const args = process.argv.slice(2);
-const opt = (name, dflt) => {
-  const i = args.indexOf(`--${name}`);
-  return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
-};
-const SELF = opt("self", null);
-const TAIL = Number(opt("tail", 4));
-const CHARS = Number(opt("chars", 600));
-const CONC = Number(opt("concurrency", 6));
-const CAPACITY_ONLY = args.includes("--capacity-only");
-const STATE = loadState();
-const MANAGED = new Set(managedThreadsOf(STATE).map((x) => JSON.stringify([x.environmentId, x.threadId])));
-const isManaged = (environmentId, threadId) => MANAGED.has(JSON.stringify([environmentId, threadId]));
-// 生效的巡检偏好（默认值 + ~/.config/bstack/t3-patrol.json），启动时加载一次。
-const PREFS = loadConfig();
-const CFG = PREFS.config;
-const KNOWN = loadEnvironments();
-const ALIAS_OF = new Map(Object.entries(KNOWN.environments).map(([alias, e]) => [e.environmentId, { alias, device: e.device }]));
-const DEVICE_OF = new Map(CFG.capacity.devices.map((d) => [KNOWN.environments[d.device]?.environmentId, d]).filter(([id]) => id));
 const LIVE = new Set(["preparing", "queued", "starting", "running", "waiting"]);
-const ROUND = args.includes("--full") ? { full: true, reason: "--full" }
-  : !STATE.lastRound?.handoffQueueVersion ? { full: true, reason: "待交接队列首次对账" }
-    : fullRoundOf(STATE.lastRound, CFG.triage);
-configurePr({ convergenceAudit: CFG.convergenceAudit });
 
-const clip = (s, n = CHARS) => {
+const clip = (s, n = 600) => {
   const t = String(s ?? "").replace(/\s+/g, " ").trim();
   return t.length > n ? `${t.slice(0, n)}…` : t;
 };
 // 尾部消息保留首尾：代理常在长汇报末尾才提问或说「等你合并」，只截开头会把这句截掉。
-const clipEnds = (s, n = CHARS) => {
+const clipEnds = (s, n = 600) => {
   const t = String(s ?? "").replace(/\s+/g, " ").trim();
   if (t.length <= n) return t;
   const head = Math.floor(n * 0.4);
@@ -130,8 +107,8 @@ function executionStateOf(r) {
 }
 
 // --capacity-only 复用一次停驻回读：等待资源、绑定工作树和最近 run 时间同源。
-async function idleStateOf(scope, t) {
-  if (LIVE.has(t.status) || !countsCapacity(t, SELF)) return {};
+async function idleStateOf(scope, t, ctx) {
+  if (LIVE.has(t.status) || !countsCapacity(t, ctx.self)) return {};
   try {
     const r = await call("t3_thread_read", { threadId: t.threadId, afterPosition: Math.max(0, (t.itemCount ?? 0) - 20), limit: 50, maxCharsPerItem: 400, ...scope });
     const last = (r.items ?? []).filter((i) => i.type === "user_message" || i.type === "assistant_message").at(-1);
@@ -144,12 +121,8 @@ async function idleStateOf(scope, t) {
   }
 }
 
-async function tailOf(environmentId, t) {
-  const env = environmentId ? { environmentId } : {};
-  // 读首条用户消息（任务原文）与尾部若干条消息；只留 user/assistant 文本。
-  const head = await call("t3_thread_read", { threadId: t.threadId, limit: 1, maxCharsPerItem: CHARS, ...env });
-  // 尾部窗口里可能全是工具调用而没有消息（默认视图只回消息），窗口逐级放大到读到为止。
-  let meta = head;
+async function tailMessagesOf(env, t, ctx) {
+  let meta = null;
   let msgs = [];
   for (const back of [40, 200, 1000]) {
     let after = Math.max(0, (t.itemCount ?? 0) - back);
@@ -162,27 +135,43 @@ async function tailOf(environmentId, t) {
       after = r.nextPosition;
     }
     msgs = items.filter((i) => i.type === "user_message" || i.type === "assistant_message");
-    if (msgs.length >= TAIL || after === 0) break;
+    if (msgs.length >= ctx.tail || after === 0) break;
   }
+  return { meta, msgs };
+}
+
+async function tailOf(environmentId, t, ctx, now) {
+  const env = environmentId ? { environmentId } : {};
+  // 首条用户消息（显式 afterPosition:-1）、尾部消息、尾部活动（合并维护检查）并发读取，减少每线程串行往返。
+  const [head, tailRes, act] = await Promise.all([
+    call("t3_thread_read", { threadId: t.threadId, afterPosition: -1, limit: 1, maxCharsPerItem: ctx.chars, ...env }),
+    tailMessagesOf(env, t, ctx),
+    activityOf(environmentId, t, ctx, now),
+  ]);
+  const meta = tailRes.meta ?? head;
+  const msgs = tailRes.msgs;
   const first = head.items.find((i) => i.type === "user_message");
   const lastMsgAt = Date.parse(msgs.at(-1)?.updatedAt ?? "") || null;
+  const minutesSinceLastMessage = LIVE.has(t.status) && lastMsgAt ? Math.round((now - lastMsgAt) / 60000) : undefined;
   return {
-    ...(await activityOf(environmentId, t, lastMsgAt)),
+    ...act,
+    ...(minutesSinceLastMessage !== undefined ? { minutesSinceLastMessage } : {}),
     // t3_thread_list 不带 worktreePath，只有 t3_thread_read 的 thread 有。
     ...executionStateOf(meta),
     task: clip(first?.text, 300),
     pendingRequestCount: meta.thread?.pendingRequestCount ?? 0,
     runs: (meta.recentRuns ?? []).slice(0, 3).map((r) => `${r.ordinal}:${r.status}${r.startedAt ? "" : "(未启动)"}@${r.completedAt ?? r.startedAt ?? r.requestedAt}`),
     waitingResources: waitOf(t.status, msgs.at(-1)),
-    tail: msgs.slice(-TAIL).map((i) => `[${i.updatedAt?.slice(5, 16)} ${i.type === "user_message" ? (i.createdBy === "user" ? "用户" : "注入") : "代理"}] ${clipEnds(i.text)}`),
+    tail: msgs.slice(-ctx.tail).map((i) => `[${i.updatedAt?.slice(5, 16)} ${i.type === "user_message" ? (i.createdBy === "user" ? "用户" : "注入") : "代理"}] ${clipEnds(i.text, ctx.chars)}`),
     lastMsgAt: msgs.at(-1)?.updatedAt ?? null,
   };
 }
 
-// 尾部活动里的两类迹象，只看消息尾部时都和正常干活没有区别：
+// 尾部活动一次读取同时覆盖：
 // - 后台进程随工具超时被杀（bgKills，不论在跑还是停着）；
-// - 在跑线程的空转：最近 30 个工具调用里有几种不同命令、距最后一条消息多少分钟。退化循环会反复执行同一类命令。
-async function activityOf(environmentId, t, lastMsgAt) {
+// - 在跑线程的空转与真实实质活动时间 lastActivityAt（排除 user_message、reasoning 与历史 run，尾页不完整时留空不误报健康）；
+// - 在跑久无活动时的 queued 故障核查（合并原 inspectMaintenance 对纳管线程的重复读）。
+async function activityOf(environmentId, t, ctx, now) {
   const env = environmentId ? { environmentId } : {};
   // 600 字够装下启动命令和紧跟其后的超时输出。
   // 停着的线程只为 bgKills 多读这一次，读不到不把线程记成取证失败。
@@ -196,12 +185,33 @@ async function activityOf(environmentId, t, lastMsgAt) {
   if (!LIVE.has(t.status)) return out;
   const calls = r.items.filter((i) => i.type === "command_execution" || i.type === "dynamic_tool").slice(-30);
   const norm = (i) => String(i.text ?? i.title ?? "").replace(/\s+/g, " ").slice(0, 120);
+  const runId = r.thread?.activeRunId ?? null;
+  const run = (r.recentRuns ?? []).find((x) => x.runId === runId);
+  // 仅当读到尾部且无截断时计算实质活动时间；排除用户消息、排队回执、历史 run 与单独 reasoning。
+  let lastActivityAt = null;
+  let fault = null;
+  let queuedRunId = null;
+  if (!r.hasMore && r.thread?.status === "running") {
+    const substantive = (r.items ?? []).filter(
+      (i) => i.type !== "user_message" && i.type !== "reasoning" && (!runId || !i.runId || i.runId === runId),
+    );
+    const ts = Math.max(Date.parse(run?.startedAt) || 0, ...substantive.map((i) => Date.parse(i.updatedAt) || 0));
+    if (ts > 0) {
+      lastActivityAt = ts;
+      if (now - ts >= ctx.cfg.thresholds.silenceMinutes * 60000) {
+        const q = await call("t3_queue", { threadId: t.threadId, action: "list", limit: 1, ...env }).catch(() => null);
+        queuedRunId = q?.items?.[0]?.queuedRunId ?? null;
+        if (queuedRunId) fault = "stalled-queued";
+      }
+    }
+  }
   return {
     ...out,
+    ...(lastActivityAt !== null ? { lastActivityAt } : {}),
+    ...(fault ? { fault, queuedRunId } : {}),
     recentToolCalls: calls.length,
     distinctRecentCommands: new Set(calls.map(norm)).size,
     sampleCommand: calls.length ? clip(norm(calls.at(-1)), 160) : null,
-    minutesSinceLastMessage: lastMsgAt ? Math.round((Date.now() - lastMsgAt) / 60000) : null,
   };
 }
 
@@ -276,34 +286,29 @@ async function liveSubagentRoots(environmentId, top) {
   return roots;
 }
 
-// rootsP 是提前发起的 liveSubagentRoots：它要列全部活跃子代理，较慢，与候选取证并行。
+// rootsP 与 projectsP 提前发起、与候选取证并行。
 // waiting：本设备上在等资源的线程标题，非空时这台设备不建新线程。
-async function occupancyOf(env, top, detailsOf, now, rootsP, waiting) {
+async function occupancyOf(env, top, detailsOf, now, rootsP, projectsP, waiting, ctx) {
   const { roots, error } = await rootsP;
   if (error) throw error;
-  const decisions = top.filter((t) => countsCapacity(t, SELF)).map((t) => ({
+  const decisions = top.filter((t) => countsCapacity(t, ctx.self)).map((t) => ({
     threadId: t.threadId, title: t.title,
     ...occupancyDecision({ thread: t, details: detailsOf(t), liveChild: roots.has(t.threadId) }),
   }));
   const occupyingIdsNow = new Set(decisions.filter((d) => d.occupies).map((d) => d.threadId));
   const occupying = top.filter((t) => occupyingIdsNow.has(t.threadId));
   // 项目清单取不到时归属不可信，暂停本设备派活并报告。
-  let projects = new Map();
-  let projectsError = null;
-  try {
-    projects = await listProjects(env.isLocal ? null : env.environmentId);
-  } catch (e) {
-    projectsError = String(e.message ?? e);
-  }
-  const unverifiedThreads = top.filter((t) => countsCapacity(t, SELF) && detailsOf(t)?.error)
+  const { projects, projectsError } = await projectsP;
+  const unverifiedThreads = top.filter((t) => countsCapacity(t, ctx.self) && detailsOf(t)?.error)
     .map((t) => ({ threadId: t.threadId, title: t.title, error: detailsOf(t).error }));
   const base = capacityOf({
     threads: occupying,
     projects,
-    device: DEVICE_OF.get(env.environmentId),
-    cfg: CFG.capacity,
+    device: ctx.deviceOf.get(env.environmentId),
+    cfg: ctx.cfg.capacity,
     diskFreeGB: env.isLocal ? localDiskFreeGB() : null,
     waiting,
+    self: ctx.self,
   });
   const capacity = {
     ...base,
@@ -321,15 +326,17 @@ const openThreadsOf = (top) => top
 
 // --capacity-only：只算容量，供派活使用。停驻线程一次回读绑定、run 与资源标记，不读活动与 PR 实况。
 // 另给项目清单（按仓库找 projectId）与未 settle 顶层线程的标题（按问题编号查重）。
-async function capacityEnv(env) {
+async function capacityEnv(env, ctx) {
   const now = Date.now();
   const scope = env.isLocal ? {} : { environmentId: env.environmentId };
-  const top = (await listAll(env.isLocal ? null : env.environmentId)).filter((t) => !isSubagent(t));
-  const rootsP = liveSubagentRoots(env.isLocal ? null : env.environmentId, top).then((roots) => ({ roots }), (error) => ({ error }));
-  const states = await pool(top, CONC, (t) => idleStateOf(scope, t));
+  const envArg = env.isLocal ? null : env.environmentId;
+  const projectsP = listProjects(envArg).then((projects) => ({ projects, projectsError: null }), (e) => ({ projects: new Map(), projectsError: String(e.message ?? e) }));
+  const top = (await listAll(envArg)).filter((t) => !isSubagent(t));
+  const rootsP = liveSubagentRoots(envArg, top).then((roots) => ({ roots }), (error) => ({ error }));
+  const states = await pool(top, ctx.conc, (t) => idleStateOf(scope, t, ctx));
   const byId = new Map(top.map((t, i) => [t.threadId, states[i]]));
-  const waiting = top.filter((t, i) => states[i].waitingResources && countsCapacity(t, SELF)).map((t) => clip(t.title, 40));
-  const { occupying, capacity, projects } = await occupancyOf(env, top, (t) => byId.get(t.threadId), now, rootsP, waiting);
+  const waiting = top.filter((t, i) => states[i].waitingResources && countsCapacity(t, ctx.self)).map((t) => clip(t.title, 40));
+  const { occupying, capacity, projects } = await occupancyOf(env, top, (t) => byId.get(t.threadId), now, rootsP, projectsP, waiting, ctx);
   return {
     environmentId: env.environmentId,
     label: env.label,
@@ -341,33 +348,80 @@ async function capacityEnv(env) {
   };
 }
 
-const QUIET_FIELDS = ["id", "link", "title", "status", "prs", "lastMsgAt", "lastRunEndedAt", "minutesSinceLastMessage", "distinctRecentCommands", "waitingResources", "hold", "triage", "triageReasons"];
+const QUIET_FIELDS = ["id", "link", "title", "status", "prs", "lastMsgAt", "lastRunEndedAt", "lastActivityAt", "minutesSinceLastMessage", "distinctRecentCommands", "waitingResources", "hold", "triage", "triageReasons"];
 const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o[k] !== undefined).map((k) => [k, o[k]]));
 
-async function snapshotEnv(env) {
+const HANDOFF_LINK_RE = /^<?t3-thread:\/\/v2\/([^/]+)\/([^/<>]+)>?$/;
+const TRIVIAL_CMD_RE = /^\$?\s*(?:pwd|ls(?:\s|$)|git\s+status(?:\s|$)|echo(?:\s|$))/;
+const TRIVIAL_TOOL_RE = /^(?:read|tool_search|list_dir|find_by_name)$/i;
+
+// 仅用于唤醒研判与提供短尾证据，绝不据此自动销账；实际接手与交付匹配仍由研判核实。
+async function handoffTargetOf(h, reachableIds, localEnvId) {
+  const m = String(h.launchedThreadLink ?? "").match(HANDOFF_LINK_RE);
+  if (!m) return null;
+  const [, targetEnvId, targetThreadId] = m;
+  if (!reachableIds.has(targetEnvId)) return { threadId: targetThreadId, environmentId: targetEnvId, error: "目标环境不可达" };
+  const scope = targetEnvId === localEnvId ? {} : { environmentId: targetEnvId };
+  try {
+    const r = await call("t3_thread_read", { threadId: targetThreadId, view: "activity", limit: 20, maxCharsPerItem: 400, ...scope });
+    const t = r.thread ?? {};
+    const latestRun = (r.recentRuns ?? [])[0] ?? null;
+    const nonReason = (r.items ?? []).filter((i) => i.type !== "reasoning");
+    const hasWorkActivity = nonReason.some(
+      (i) => i.type === "file_change"
+        || (i.type === "command_execution" && !TRIVIAL_CMD_RE.test(String(i.text ?? "").trim()))
+        || (i.type === "dynamic_tool" && !TRIVIAL_TOOL_RE.test(String(i.title ?? "").trim())),
+    );
+    const lastActivityAt = Math.max(0, ...nonReason.filter((i) => i.type !== "user_message").map((i) => Date.parse(i.updatedAt) || 0)) || null;
+    return {
+      threadId: targetThreadId,
+      environmentId: targetEnvId,
+      link: t.link ?? h.launchedThreadLink,
+      status: t.status ?? null,
+      worktreePath: t.worktreePath ?? null,
+      itemCount: t.itemCount ?? null,
+      queuedSince: latestRun?.requestedAt ?? null,
+      lastActivityAt: lastActivityAt ? new Date(lastActivityAt).toISOString() : null,
+      hasWorkActivity,
+      tail: nonReason.slice(-8).map((i) => ({ pos: i.position, at: i.updatedAt?.slice(0, 19), type: i.type, ...(i.title ? { title: i.title } : {}), text: clip(i.text, 350) })),
+    };
+  } catch (e) {
+    return { threadId: targetThreadId, environmentId: targetEnvId, error: String(e.message ?? e) };
+  }
+}
+
+async function snapshotEnv(env, ctx) {
   const now = Date.now();
-  const all = await listAll(env.isLocal ? null : env.environmentId);
+  const envArg = env.isLocal ? null : env.environmentId;
+  const projectsP = listProjects(envArg).then((projects) => ({ projects, projectsError: null }), (e) => ({ projects: new Map(), projectsError: String(e.message ?? e) }));
+  const all = await listAll(envArg);
   const top = all.filter((t) => !isSubagent(t));
-  const rootsP = liveSubagentRoots(env.isLocal ? null : env.environmentId, top).then((roots) => ({ roots }), (error) => ({ error }));
-  const eligible = top.filter((t) => !isReviewBot(t) && !isProbe(t) && t.threadId !== SELF);
-  // 命名和故障检查覆盖所有合格顶层线程。
+  const rootsP = liveSubagentRoots(envArg, top).then((roots) => ({ roots }), (error) => ({ error }));
+  const eligible = top.filter((t) => !isReviewBot(t) && !isProbe(t) && t.threadId !== ctx.self);
+  // 命名和故障检查覆盖所有合格顶层线程；纳管线程的运行活动合并到 tailOf/activityOf 单次读取。
   const scope = env.isLocal ? {} : { environmentId: env.environmentId };
   const maintenance = [];
   const patrolExcluded = [];
   const idleStates = new Map();
-  const classified = await pool(eligible, CONC, async (t) => {
+  const classified = await pool(eligible, ctx.conc, async (t) => {
+    if (ctx.isManaged(env.environmentId, t.threadId)) {
+      const fault = ["failed", "interrupted", "cancelled"].includes(t.status) ? { fault: "failed", faultRunId: t.latestRunId ?? null } : {};
+      return { ...t, ...fault };
+    }
     const naming = renameOf(t.title, (t.pullRequests ?? []).filter((p) => p.source === "created").map((p) => `${p.repository}#${p.number}:${p.state}`));
-    const health = await inspectMaintenance(t, scope, CFG.thresholds, now);
-    if (isManaged(env.environmentId, t.threadId)) return { ...t, ...health };
+    const [health, idle] = await Promise.all([
+      inspectMaintenance(t, scope, ctx.cfg.thresholds, now),
+      idleStateOf(scope, t, ctx),
+    ]);
     const item = { id: t.threadId, title: clip(t.title, 80), link: t.link, status: t.status, scope: "maintenance", ...naming, ...health };
     if (health.fault || naming.needsRename || health.error) maintenance.push(item);
     patrolExcluded.push({ id: item.id, title: item.title, link: item.link, reason: "无派出或交接目标台账" });
-    idleStates.set(t.threadId, await idleStateOf(scope, t));
+    idleStates.set(t.threadId, idle);
     return null;
   });
   const candidates = classified.filter(Boolean);
   const owned = (t) => candidates.some((c) => c.threadId === t.threadId);
-  const enriched = await pool(candidates, CONC, async (t) => {
+  const enriched = await pool(candidates, ctx.conc, async (t) => {
       const base = {
         id: t.threadId,
         link: t.link,
@@ -381,10 +435,12 @@ async function snapshotEnv(env) {
         prs: (t.pullRequests ?? []).map((p) => `${p.repository}#${p.number}:${p.state}${p.watching === false ? "(unwatched)" : ""}`),
       };
       try {
-        // watching 状态以 list_thread_pull_requests 为准：t3_thread_list 的快照字段会漏标，
-        // 「PR open 但没挂监听」是高频故障，每轮都要显式采。
-        const tail = await tailOf(env.isLocal ? null : env.environmentId, t);
-        const livePrs = (await call("list_thread_pull_requests", { threadId: t.threadId, ...(env.isLocal ? {} : { environmentId: env.environmentId }) }).catch(() => null))?.pullRequests;
+        // tailOf 与 list_thread_pull_requests 并发，减少串行往返。
+        const [tail, livePrsResp] = await Promise.all([
+          tailOf(envArg, t, ctx, now),
+          call("list_thread_pull_requests", { threadId: t.threadId, ...scope }).catch(() => null),
+        ]);
+        const livePrs = livePrsResp?.pullRequests;
         // 挂了监听的 open PR 仍要对账：订阅存在 ≠ 事件真的唤醒了线程。
         // latestAt 晚于线程最后消息说明有新结论而线程没反应——标 (stale)，按「监听掉了」处理。
         const lastMsgMs = Date.parse(tail.lastMsgAt ?? "") || 0;
@@ -392,7 +448,7 @@ async function snapshotEnv(env) {
         const unwatchedUrls = [];
         const prs = livePrs
           ? await pool(
-              livePrs, CONC, async (p) => {
+              livePrs, ctx.conc, async (p) => {
                 let tag = `${p.repository}#${p.number}:${p.state}${p.watching === false ? "(unwatched)" : ""}`;
                 if (p.state !== "open") return tag;
                 if (p.watching === false && p.url) unwatchedUrls.push(p.url);
@@ -405,6 +461,7 @@ async function snapshotEnv(env) {
             })
           : base.prs;
         const prHealth = health.map((h) => ({
+          repo: h.repo,
           pr: `#${h.num}`,
           host: h.host,
           head: h.head,
@@ -423,7 +480,8 @@ async function snapshotEnv(env) {
           inline24h: h.inline24h,
           inlineP0P2: h.inlineP0P2,
         }));
-        return { ...base, prs, ...tail, ...needsWatchOf(prs), ...(unwatchedUrls.length ? { needsWatchUrls: unwatchedUrls } : {}), ...renameOf(t.title, prs), ...convergenceOf(health), ...(prHealth.length ? { prHealth } : {}) };
+        const openPrUrls = Object.fromEntries((livePrs ?? []).filter((p) => p.state === "open" && p.url).map((p) => [`${p.repository}#${p.number}`, p.url]));
+        return { ...base, prs, ...tail, ...(Object.keys(openPrUrls).length ? { openPrUrls } : {}), ...needsWatchOf(prs), ...(unwatchedUrls.length ? { needsWatchUrls: unwatchedUrls } : {}), ...renameOf(t.title, prs), ...convergenceOf(health), ...(prHealth.length ? { prHealth } : {}) };
       } catch (e) {
         // 取不到详情 ≠ 线程没事：标成 incomplete，报告必须逐条交代（否则会被当成「推进中」）。
         return { ...base, ...renameOf(t.title, base.prs), error: String(e.message ?? e), incomplete: true };
@@ -432,22 +490,50 @@ async function snapshotEnv(env) {
   const byId = new Map(enriched.map((x) => [x.id, x]));
   // 排除的是巡检处置，不是实际占用；仅补容量所需的只读绑定/run/资源字段。
   for (const [id, state] of idleStates) byId.set(id, state);
-  const waiting = top.filter((t) => byId.get(t.threadId)?.waitingResources && countsCapacity(t, SELF)).map((t) => clip(t.title, 40));
-  const { occupying, capacity, projects } = await occupancyOf(env, top, (t) => byId.get(t.threadId), now, rootsP, waiting);
-  const prevUsed = STATE.lastRound?.occupancy?.[env.environmentId];
+  const waiting = top.filter((t) => byId.get(t.threadId)?.waitingResources && countsCapacity(t, ctx.self)).map((t) => clip(t.title, 40));
+  const { occupying, capacity, projects } = await occupancyOf(env, top, (t) => byId.get(t.threadId), now, rootsP, projectsP, waiting, ctx);
+  return {
+    env,
+    now,
+    top,
+    owned,
+    enriched,
+    occupying,
+    capacity,
+    projects,
+    patrolExcluded,
+    maintenance,
+  };
+}
+
+function finalizeEnv(raw, ctx, { targetBySource, envCapacityById }) {
+  const { env, now, top, owned, enriched, occupying, capacity, projects, patrolExcluded, maintenance } = raw;
+  const prevUsed = ctx.state.lastRound?.occupancy?.[env.environmentId];
   const deviceFreed = Number.isInteger(prevUsed) && capacity.used < prevUsed;
   const active = occupying.length;
   const occupyingTitles = occupying.map((t) => clip(t.title, 40));
   const real = enriched
     .filter((x) => !isDelegatedTask(x.task, x.hasWorktree))
     .map((x) => {
-      const pendingHandoff = STATE.pendingHandoffs.find((h) => h.sourceEnvironmentId === env.environmentId && h.sourceThreadId === x.id);
-      const candidate = { ...x, ...(pendingHandoff ? { pendingHandoff } : {}) };
-      const hold = STATE.threads[threadKey(env.environmentId, x.id)] ?? null;
-      return { ...candidate, ...(hold ? { hold } : {}), ...triageOf(candidate, { since: ROUND.full ? null : ROUND.since, thresholds: CFG.thresholds, now, deviceFreed, resourceWakeHours: CFG.triage.resourceWakeHours, hold }) };
+      const key = threadKey(env.environmentId, x.id);
+      const pendingHandoff = ctx.state.pendingHandoffs.find((h) => h.sourceEnvironmentId === env.environmentId && h.sourceThreadId === x.id);
+      const handoffTarget = pendingHandoff ? targetBySource.get(key) ?? null : null;
+      let handoffTargetPoolReady = false;
+      if (pendingHandoff && !pendingHandoff.launchedThreadLink && !pendingHandoff.launch && !pendingHandoff.needsUser) {
+        const targetCap = envCapacityById.get(pendingHandoff.targetEnvironmentId);
+        const repoKey = Object.keys(targetCap?.freeByRepo ?? {}).find((k) => k.toLowerCase() === String(pendingHandoff.canonicalKey ?? "").toLowerCase());
+        handoffTargetPoolReady = Boolean(targetCap && !(targetCap.blocked?.length) && repoKey && targetCap.freeByRepo[repoKey] > 0);
+      }
+      const candidate = {
+        ...x,
+        ...(pendingHandoff ? { pendingHandoff } : {}),
+        ...(handoffTarget ? { handoffTarget } : {}),
+        ...(handoffTargetPoolReady ? { handoffTargetPoolReady } : {}),
+      };
+      const hold = ctx.state.threads[key] ?? null;
+      return { ...candidate, ...(hold ? { hold } : {}), ...triageOf(candidate, { since: ctx.round.full ? null : ctx.round.since, thresholds: ctx.cfg.thresholds, now, deviceFreed, resourceWakeHours: ctx.cfg.triage.resourceWakeHours, hold }) };
     });
-  // 兜底对账：被任何过滤规则排除、但停在失败态的真实顶层线程。过滤规则一改就可能误杀，
-  // 把误杀的线程留在这份名单里，巡检每轮必须逐个过——静默消失比多算几条候选危险得多。
+  // 兜底对账：被任何过滤规则排除、但停在失败态的真实顶层线程。
   const realIds = new Set(real.map((x) => x.id));
   const failedTopLevel = top
     .filter((t) => owned(t) && ["failed", "interrupted", "cancelled"].includes(t.status) && !realIds.has(t.threadId) && !isProbe(t) && !isReviewBot(t))
@@ -461,7 +547,6 @@ async function snapshotEnv(env) {
       updatedAt: t.updatedAt,
       source: "filtered",
     }));
-  // 失败清单同时收候选内与候选外失败线程。判定表只负责动作；这份清单负责「一个都不漏」。
   const failedThreads = [
     ...real
       .filter((x) => ["failed", "interrupted", "cancelled"].includes(x.status))
@@ -481,7 +566,6 @@ async function snapshotEnv(env) {
     ...maintenance.filter((x) => x.fault === "failed").map((x) => ({ ...x, source: "maintenance" })),
     ...failedTopLevel,
   ];
-  // 三项体检各给一份环境级清单，巡检逐条处理、逐条对账，不必再遍历候选找开关。
   const needsWatchThreads = real
     .filter((x) => x.needsWatch)
     .map((x) => ({ id: x.id, link: x.link, prs: x.needsWatchPrs, urls: x.needsWatchUrls ?? [] }));
@@ -524,14 +608,30 @@ async function snapshotEnv(env) {
   };
 }
 
-async function main() {
+export async function runSnapshot({ self = null, tail = 4, chars = 600, concurrency = 6, capacityOnly = false, full = false, connected = false } = {}) {
   if (!hasSession()) {
-    console.error(NO_SESSION);
-    process.exit(2);
+    const err = new Error(NO_SESSION);
+    err.exitCode = 2;
+    throw err;
   }
+  const state = loadState();
+  const managed = new Set(managedThreadsOf(state).map((x) => JSON.stringify([x.environmentId, x.threadId])));
+  const prefs = loadConfig();
+  const cfg = prefs.config;
+  const known = loadEnvironments();
+  const aliasOf = new Map(Object.entries(known.environments).map(([alias, e]) => [e.environmentId, { alias, device: e.device }]));
+  const deviceOf = new Map(cfg.capacity.devices.map((d) => [known.environments[d.device]?.environmentId, d]).filter(([id]) => id));
+  const round = full ? { full: true, reason: "--full" }
+    : !state.lastRound?.handoffQueueVersion ? { full: true, reason: "待交接队列首次对账" }
+      : fullRoundOf(state.lastRound, cfg.triage);
+  configurePr({ convergenceAudit: cfg.convergenceAudit });
+  const ctx = {
+    self, tail, chars, conc: concurrency, state, cfg, known, aliasOf, deviceOf, round,
+    isManaged: (environmentId, threadId) => managed.has(JSON.stringify([environmentId, threadId])),
+  };
   // 以开始时间作快照时间：取证过程中发生的事件留给下一轮的分诊去看见。
   const generatedAt = new Date().toISOString();
-  await connect("t3-patrol");
+  if (!connected) await connect("t3-patrol");
   const links = await call("t3_environment_links", {});
   const envs = [{ environmentId: links.environmentId, label: "本机", isLocal: true }];
   const unreachable = [];
@@ -539,16 +639,31 @@ async function main() {
     if (l.status === "reachable") envs.push({ environmentId: l.environmentId, label: l.label });
     else unreachable.push({ environmentId: l.environmentId, label: l.label, status: l.status, error: l.lastError });
   }
-  const results = await pool(
-    envs.map((e) => () => (CAPACITY_ONLY ? capacityEnv(e) : snapshotEnv(e)).catch((err) => ({ environmentId: e.environmentId, label: e.label, error: String(err.message ?? err) }))),
-    4,
-    (run) => run(),
-  );
-  const { version, ...prefs } = CFG;
-  const config = { source: PREFS.source, warnings: PREFS.warnings, errors: PREFS.errors, ...prefs };
-  const known = KNOWN;
-  const aliasOf = ALIAS_OF;
-  for (const d of CFG.capacity.devices) {
+  let results;
+  if (capacityOnly) {
+    results = await pool(
+      envs.map((e) => () => capacityEnv(e, ctx).catch((err) => ({ environmentId: e.environmentId, label: e.label, error: String(err.message ?? err) }))),
+      4,
+      (run) => run(),
+    );
+  } else {
+    const reachableIds = new Set(envs.map((e) => e.environmentId));
+    const launchedHandoffs = (state.pendingHandoffs ?? []).filter((h) => h.launchedThreadLink);
+    const [rawEnvs, handoffTargets] = await Promise.all([
+      pool(
+        envs.map((e) => () => snapshotEnv(e, ctx).catch((err) => ({ environmentId: e.environmentId, label: e.label, error: String(err.message ?? err) }))),
+        4,
+        (run) => run(),
+      ),
+      pool(launchedHandoffs, 4, async (h) => [threadKey(h.sourceEnvironmentId, h.sourceThreadId), await handoffTargetOf(h, reachableIds, links.environmentId)]),
+    ]);
+    const targetBySource = new Map(handoffTargets);
+    const envCapacityById = new Map(rawEnvs.filter((r) => !r.error && r.capacity).map((r) => [r.env.environmentId, r.capacity]));
+    results = rawEnvs.map((r) => (r.error ? r : finalizeEnv(r, ctx, { targetBySource, envCapacityById })));
+  }
+  const { version, ...prefsRest } = cfg;
+  const config = { source: prefs.source, warnings: prefs.warnings, errors: prefs.errors, ...prefsRest };
+  for (const d of cfg.capacity.devices) {
     if (!known.environments[d.device]) config.warnings.push(`capacity.devices：设备 ${d.device} 不在 environments.json，它的池本轮不生效`);
   }
   const linked = new Set([...envs, ...unreachable].map((e) => e.environmentId));
@@ -562,15 +677,35 @@ async function main() {
   };
   const environments = results.map((r) => ({ ...(aliasOf.get(r.environmentId) ?? {}), ...r }));
   for (const u of unreachable) Object.assign(u, aliasOf.get(u.environmentId) ?? {});
-  const triage = CAPACITY_ONLY ? undefined : { full: ROUND.full, ...(ROUND.full ? { reason: ROUND.reason } : { since: ROUND.since }) };
-  const lastRound = STATE.lastRound ? { at: STATE.lastRound.at } : null;
-  const snapshot = { generatedAt, config, lastRound, pendingHandoffs: STATE.pendingHandoffs, triage, environmentsFile, unreachable, environments };
+  const triage = capacityOnly ? undefined : { full: round.full, ...(round.full ? { reason: round.reason } : { since: round.since }) };
+  const lastRound = state.lastRound ? { at: state.lastRound.at } : null;
+  return { generatedAt, localEnvironmentId: links.environmentId, config, lastRound, pendingHandoffs: state.pendingHandoffs, triage, environmentsFile, unreachable, environments };
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const opt = (name, dflt) => {
+    const i = args.indexOf(`--${name}`);
+    return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
+  };
+  const snapshot = await runSnapshot({
+    self: opt("self", null),
+    tail: Number(opt("tail", 4)),
+    chars: Number(opt("chars", 600)),
+    concurrency: Number(opt("concurrency", 6)),
+    capacityOnly: args.includes("--capacity-only"),
+    full: args.includes("--full"),
+  });
   console.log(JSON.stringify(snapshot, null, 1));
 }
 
 // 技能常经符号链接安装：比较 realpath，否则直接运行时静默不执行。
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   main().catch((e) => {
+    if (e.exitCode === 2) {
+      console.error(e.message);
+      process.exit(2);
+    }
     console.error(e.stack ?? String(e));
     process.exitCode = 1;
   });

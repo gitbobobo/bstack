@@ -1,28 +1,29 @@
 #!/usr/bin/env node
 // 巡检一轮的脚本骨架：主代理只读 start 的决策包、派子代理、审批决定、跑 run 与 finish。
 //
-// 用法（--dir 缺省 /tmp/t3-patrol，四个子命令共用）：
-//   node patrol-round.mjs start --self <本线程 id>
-//       跑完整快照（写 <dir>/snapshot.json），代挂缺失的 PR 监听，按批写研判输入 <dir>/judge-N.json，
-//       题库有缺口时写补货输入 <dir>/refill/*.json；stdout 输出决策包（字段见 packOf）。
-//   node patrol-round.mjs review <judge-N.out.json …>
+// 用法（--dir 缺省为本轮隔离目录 /tmp/t3-patrol/round-<时间戳>，review/run/finish 自动沿用最近目录）：
+//   node patrol-round.mjs start [--self <本线程 id>] [--dir <目录>]
+//       进程内跑完整快照（写 <dir>/snapshot.json），并发代挂缺失的 PR 监听、预取研判证据与设备锁核查、生成补货切片；
+//       stdout 输出决策包（字段见 packOf）。省略 --self 时自动读取本机 t3_thread_list.currentThreadId。
+//   node patrol-round.mjs review <judge-N.out.json …> [--dir <目录>]
 //       合并研判结果到 <dir>/decisions.json，输出一行一条的审批表；主代理改 decisions.json 即可否决或修改。
-//   node patrol-round.mjs run
-//       执行 decisions.json：交接入账/销账，calls 逐条调用并回读（消息等到对应 run 启动，最多 2 分钟；改名、settle 核状态）。
+//   node patrol-round.mjs run [--dir <目录>]
+//       执行 decisions.json：交接入账/销账，calls 逐条调用并回读（消息用快退避等待对应 run 启动，最多 2 分钟；改名、settle 核状态）。
 //       重跑只补跑没有成功结果的调用，改过失败项的 calls 后再跑一次即可补救。
-//   node patrol-round.mjs finish [--dispatch <dispatch-queue 输出>]
+//   node patrol-round.mjs finish [--dispatch <dispatch-queue 输出>] [--dir <目录>]
 //       写线程状态表与本轮记账，stdout 输出报告骨架（Markdown）。
 // 研判结果（每项一条线程）：{ environmentId, threadId, link, title, kind, action, summary, calls?, handoff?, handoffResolve?,
 //   closeout?, waitFor?, recheckMinutes?, needsUser?, blocker? }，格式见 references/judge.md。
 
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { call, connect, hasSession, NO_SESSION } from "./t3-mcp.mjs";
+import { call, connect, hasSession, NO_SESSION, pool } from "./t3-mcp.mjs";
 import { isSettle, runCalls, watchAll } from "./patrol-batch.mjs";
 import { inspectMaintenance } from "./patrol-maintenance.mjs";
-import { PATROL_MODEL } from "./patrol-config.mjs";
+import { PATROL_MODEL, PATROL_SUBAGENT_MODEL } from "./patrol-config.mjs";
+import { deviceCheckLocal, prEvidence, threadEvidence } from "./patrol-evidence.mjs";
+import { runSnapshot } from "./patrol-snapshot.mjs";
 import { commitRound, loadState, managedKeys, putHandoff, recordDecisions, resolveHandoff, saveState, threadKey } from "./patrol-state.mjs";
 
 const SCRIPTS = dirname(fileURLToPath(import.meta.url));
@@ -74,7 +75,7 @@ export function packOf(snap, { dir, batches, watch = [], dispatch }) {
   if (ef.unlisted?.length || ef.missing?.length) warnings.push(`environments.json 与本轮环境不一致：unlisted ${ef.unlisted?.length ?? 0}，missing ${ef.missing?.length ?? 0}，按 snapshot.md「设备对照」重认`);
   return {
     dir, snapshot: join(dir, "snapshot.json"), generatedAt: snap.generatedAt,
-    triage: snap.triage, lastRound: snap.lastRound, modelSelection: PATROL_MODEL,
+    triage: snap.triage, lastRound: snap.lastRound, modelSelection: PATROL_MODEL, subagentModelSelection: PATROL_SUBAGENT_MODEL,
     ...(warnings.length ? { warnings } : {}),
     ...([...(snap.config?.errors ?? []), ...(ef.errors ?? [])].length ? { errors: [...(snap.config?.errors ?? []), ...(ef.errors ?? [])] } : {}),
     unreachable: (snap.unreachable ?? []).map((u) => u.alias ?? u.label),
@@ -89,15 +90,99 @@ export function packOf(snap, { dir, batches, watch = [], dispatch }) {
 
 export const recoveryMessage = "【巡检恢复】请在原工作区核对已有工作，恢复到故障前的中断点，保留排队中的用户指令。本次维护只核验恢复情况。";
 
-export function judgeInput(snap, batch, { out }) {
+const QUEUED_STATUS = new Set(["preparing", "queued", "starting"]);
+const isSettleCandidate = (it) => {
+  if (it.kind === "maintenance" || it.kind === "rename") return false;
+  const hasOpen = (it.prHealth ?? []).length > 0 || (it.prs ?? []).some((p) => /:open\b/.test(p));
+  const hasMerged = (it.prs ?? []).some((p) => /:merged\b/.test(p));
+  if (it.pendingHandoff?.launchedThreadLink && it.handoffTarget?.hasWorkActivity) return true;
+  if (!hasOpen && hasMerged) return true;
+  if (!hasOpen && it.status === "completed" && !it.pendingHandoff) return true;
+  return false;
+};
+
+function contextOf(snap) {
+  return {
+    environments: (snap.environments ?? []).map((e) => ({
+      alias: e.alias ?? e.label,
+      environmentId: e.environmentId,
+      ...(e.error ? { error: e.error } : {
+        capacity: poolText(e.capacity),
+        ...(e.capacity?.blocked?.length ? { blocked: e.capacity.blocked } : {}),
+        ...(e.capacity?.freeByRepo ? { freeByRepo: e.capacity.freeByRepo } : {}),
+        projects: e.projects ?? [],
+      }),
+    })),
+    unreachable: (snap.unreachable ?? []).map((u) => u.alias ?? u.label),
+    openThreads: (snap.environments ?? []).flatMap((e) => (e.openThreads ?? []).map((t) => ({
+      env: e.alias ?? e.label,
+      id: t.id,
+      title: t.title,
+      status: t.status,
+      ...(t.prs?.length ? { prs: t.prs } : {}),
+    }))),
+  };
+}
+
+// 预取研判所需轻量证据（尾活动、排队项、设备锁、问题 PR 详情），消除子代理反复手工补读与重跑快照。
+async function prefetchJudge(snap, batches) {
+  const localEnvironmentId = snap.localEnvironmentId ?? null;
+  const tasks = [];
+  for (const b of batches) {
+    for (const it of b.items) {
+      if (it.kind === "rename") continue;
+      tasks.push({ envId: b.environmentId, it });
+    }
+  }
+  const results = await pool(tasks, 4, async ({ envId, it }) => {
+    const key = threadKey(envId, it.id);
+    const needQueue = QUEUED_STATUS.has(it.status) || it.fault === "stalled-queued";
+    const needDevices = isSettleCandidate(it);
+    const ev = await threadEvidence(`${it.id}@${envId}`, { items: 12, chars: 500, queue: needQueue, devices: needDevices, localEnvironmentId });
+    const needPrs = [];
+    if (it.kind === "hot" && it.openPrUrls) {
+      const stalePrs = new Set((it.prs ?? []).filter((p) => p.includes("(stale)")).map((p) => p.split(":")[0]));
+      for (const h of it.prHealth ?? []) {
+        const tag = h.repo ? `${h.repo}${h.pr}` : null;
+        if (!tag || !it.openPrUrls[tag]) continue;
+        const hasFail = (h.failChecks ?? []).length > 0;
+        const overduePending = (h.checks ?? []).some((c) => c.state === "pending" && Date.parse(c.at ?? "") && Date.now() - Date.parse(c.at) >= (snap.config?.thresholds?.reviewWaitMinutes ?? 30) * 60000);
+        if (stalePrs.has(tag) || hasFail || overduePending || it.needsConvergenceAudit) needPrs.push(`${tag}@${it.openPrUrls[tag]}`);
+      }
+    }
+    const prDetails = needPrs.length ? await pool(needPrs, 3, (spec) => prEvidence(spec, { chars: 500 })) : [];
+    return [key, {
+      ...(ev.error ? { evidenceError: ev.error } : {
+        evidence: {
+          task: ev.task,
+          recentRuns: ev.recentRuns,
+          ...(ev.queue ? { queue: ev.queue } : {}),
+          activity: ev.activity,
+        },
+        ...(ev.deviceCheck ? { deviceCheck: ev.deviceCheck } : {}),
+      }),
+      ...(prDetails.length ? { prDetails } : {}),
+    }];
+  });
+  return new Map(results);
+}
+
+export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
+  const items = prefetched
+    ? batch.items.map((it) => {
+        const extra = prefetched.get(threadKey(batch.environmentId, it.id));
+        return extra ? { ...it, ...extra } : it;
+      })
+    : batch.items;
   return {
     generatedAt: snap.generatedAt, lastRound: snap.lastRound,
     thresholds: snap.config?.thresholds, convergenceAudit: snap.config?.convergenceAudit, modelSelection: PATROL_MODEL,
     environment: { alias: batch.alias, environmentId: batch.environmentId },
-    items: batch.items, out,
+    context: contextOf(snap),
+    items, out,
     ...(batch.items.some((i) => i.kind === "maintenance") ? { maintenanceRecoveryMessage: recoveryMessage } : {}),
     commands: {
-      evidence: `node ${join(SCRIPTS, "patrol-evidence.mjs")} --thread <threadId>@${batch.environmentId} [--pr <owner/repo#N>@<PR URL>] [--after <position>] [--queue]`,
+      evidence: `node ${join(SCRIPTS, "patrol-evidence.mjs")} --thread <threadId>@${batch.environmentId} [--pr <owner/repo#N>@<PR URL>] [--after <position>] [--queue] [--devices]`,
     },
   };
 }
@@ -181,14 +266,17 @@ export function settleGuard(d, c, pendingHandoffs) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const STARTED = new Set(["starting", "running", "completed", "failed", "interrupted", "cancelled"]);
-const VERIFY_STEP = Number(process.env.T3_PATROL_VERIFY_STEP_MS ?? 15000);
+const CUSTOM_VERIFY_STEP = process.env.T3_PATROL_VERIFY_STEP_MS !== undefined ? Number(process.env.T3_PATROL_VERIFY_STEP_MS) : null;
+const VERIFY_BACKOFF = [1500, 2500, 4000, 5000];
 const VERIFY_MAX = Number(process.env.T3_PATROL_VERIFY_MAX_MS ?? 120000);
 
-// 回读写操作的可观察结果：消息看对应 run，改名看标题，settle 看状态。
+// 回读写操作的可观察结果：消息用实际截止时间＋快退避看对应 run（并把剩余预算传给在途请求），改名看标题，settle 看状态。
 async function verify(c, result) {
   const scope = { environmentId: c.args.environmentId, threadId: c.args.threadId };
-  for (let waited = 0; ; waited += VERIFY_STEP) {
-    const h = await call("t3_thread_read", { ...scope, limit: 1, maxCharsPerItem: 1 }).catch((e) => ({ error: e.message }));
+  const deadline = Date.now() + VERIFY_MAX;
+  for (let attempt = 0; ; attempt++) {
+    const budget = Math.max(1000, Math.min(15000, deadline - Date.now()));
+    const h = await call("t3_thread_read", { ...scope, limit: 1, maxCharsPerItem: 1 }, { timeoutMs: budget }).catch((e) => ({ error: e.message }));
     if (h.error) return { verified: "unknown", error: h.error };
     if (c.tool === "t3_thread_update") return { verified: h.thread?.title === c.args.title ? "renamed" : "title-mismatch" };
     if (c.tool === "t3_thread_organize") return { verified: h.thread?.settled ? "settled" : "not-settled" };
@@ -197,12 +285,14 @@ async function verify(c, result) {
     const runs = h.recentRuns ?? [];
     const run = result?.runId ? runs.find((r) => (r.runId ?? r.id) === result.runId) : null;
     if (run && STARTED.has(run.status)) return { verified: run.status, runId: run.runId ?? run.id };
-    if (waited >= VERIFY_MAX) return { verified: run?.status ?? "not-started" };
-    await sleep(VERIFY_STEP);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { verified: run?.status ?? "not-started" };
+    const step = CUSTOM_VERIFY_STEP ?? VERIFY_BACKOFF[Math.min(attempt, VERIFY_BACKOFF.length - 1)];
+    await sleep(Math.min(step, remaining));
   }
 }
 
-export function reportOf(snap, decisions, { dispatch = null } = {}) {
+export function reportOf(snap, decisions, { dispatch = null, pendingHandoffs = null } = {}) {
   const lines = [`## 巡检 ${snap.generatedAt}`, "", `派活模型：${PATROL_MODEL.model}（${PATROL_MODEL.options.thinking}）｜分诊：${snap.triage?.full ? `全量（${snap.triage.reason}）` : "增量"}`];
   for (const e of snap.environments ?? []) {
     lines.push("", `### ${e.alias ?? e.label}`);
@@ -226,9 +316,19 @@ export function reportOf(snap, decisions, { dispatch = null } = {}) {
     for (const d of dispatch.recheck ?? []) lines.push(`- 转重核 ${d.ref}：${d.reason}`);
     for (const i of dispatch.idle ?? []) lines.push(`- 空位 ${i.device}/${i.pool} 余 ${i.free}：${i.reason ?? "出队未提供原因"}`);
   }
-  const ask = decisions.filter((d) => d.needsUser);
+  const askKeys = new Set();
+  const ask = [];
+  for (const d of decisions.filter((x) => x.needsUser)) {
+    askKeys.add(threadKey(d.environmentId, d.threadId));
+    ask.push(`- ${d.link ?? d.threadId}：${d.needsUser}`);
+  }
+  // 被分诊压住的待交接项若带 needsUser，从最新台账呈报（避免本轮已清除授权后仍误报）。
+  for (const h of (pendingHandoffs ?? snap.pendingHandoffs ?? []).filter((x) => x.needsUser)) {
+    const key = threadKey(h.sourceEnvironmentId, h.sourceThreadId);
+    if (!askKeys.has(key)) ask.push(`- ${h.sourceLink ?? h.sourceThreadId}：${h.needsUser}`);
+  }
   const blocked = decisions.filter((d) => d.blocker || (d.results ?? []).some((r) => !r.ok));
-  if (ask.length) lines.push("", "### 需要你决定", ...ask.map((d) => `- ${d.link ?? d.threadId}：${d.needsUser}`));
+  if (ask.length) lines.push("", "### 需要你决定", ...ask);
   if (blocked.length) lines.push("", "### 阻塞", ...blocked.map((d) => `- ${d.link ?? d.threadId}：${d.blocker ?? (d.results ?? []).filter((r) => !r.ok).map((r) => r.error).join("；")}`));
   return `${lines.join("\n")}\n`;
 }
@@ -259,31 +359,56 @@ async function dispatchStatus(snap, dir) {
 
 const readJson = (f) => JSON.parse(readFileSync(f, "utf8").replace(/^\uFEFF/, ""));
 
+const BASE_DIR = "/tmp/t3-patrol";
+const LATEST_DIR_FILE = join(BASE_DIR, "latest-dir");
+const roundDirPrefix = () => `round-${new Date().toISOString().replace(/[:.]/g, "-")}-`;
+function resolveDir(cmd, explicit) {
+  if (explicit) return explicit;
+  if (cmd === "start") {
+    mkdirSync(BASE_DIR, { recursive: true });
+    return mkdtempSync(join(BASE_DIR, roundDirPrefix()));
+  }
+  if (existsSync(LATEST_DIR_FILE)) {
+    const saved = readFileSync(LATEST_DIR_FILE, "utf8").trim();
+    if (saved) return saved;
+  }
+  return BASE_DIR;
+}
+
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const [cmd, ...args] = process.argv.slice(2);
   const opt = (n) => {
     const i = args.indexOf(`--${n}`);
     return i >= 0 ? args[i + 1] : undefined;
   };
-  const dir = opt("dir") ?? "/tmp/t3-patrol";
+  const explicitDir = opt("dir");
+  const dir = resolveDir(cmd, explicitDir);
   const decisionsFile = join(dir, "decisions.json");
   try {
     if (cmd === "start") {
-      const self = opt("self");
-      if (!self) throw new Error("start 需要 --self <本线程 id>");
-      mkdirSync(dir, { recursive: true });
-      const s = spawnSync(process.execPath, [join(SCRIPTS, "patrol-snapshot.mjs"), "--self", self], { encoding: "utf8", maxBuffer: 1 << 28 });
-      if (s.status !== 0) {
-        console.error(s.stderr);
-        process.exit(s.status === 2 ? 2 : 1);
+      if (!hasSession()) {
+        console.error(NO_SESSION);
+        process.exit(2);
       }
-      writeFileSync(join(dir, "snapshot.json"), s.stdout);
-      const snap = JSON.parse(s.stdout);
       await connect("t3-patrol-round");
-      const watch = await watchAll(snap);
+      let self = opt("self");
+      if (!self) {
+        const listed = await call("t3_thread_list", { limit: 1 });
+        self = listed?.currentThreadId ?? null;
+        if (!self) throw new Error("start 未拿到 currentThreadId，请显式传 --self <本线程 id>");
+      }
+      mkdirSync(dir, { recursive: true });
+      const snap = await runSnapshot({ self, connected: true, full: args.includes("--full") });
+      writeFileSync(join(dir, "snapshot.json"), `${JSON.stringify(snap, null, 1)}\n`);
       const batches = judgeBatches(snap, { size: snap.config?.subagents?.judgeBatch ?? 4 });
-      batches.forEach((b, i) => writeFileSync(join(dir, `judge-${i + 1}.json`), `${JSON.stringify(judgeInput(snap, b, { out: join(dir, `judge-${i + 1}.out.json`) }), null, 1)}\n`));
-      const dispatch = await dispatchStatus(snap, dir);
+      const [watch, prefetched, dispatch] = await Promise.all([
+        watchAll(snap),
+        prefetchJudge(snap, batches),
+        dispatchStatus(snap, dir),
+      ]);
+      batches.forEach((b, i) => writeFileSync(join(dir, `judge-${i + 1}.json`), `${JSON.stringify(judgeInput(snap, b, { out: join(dir, `judge-${i + 1}.out.json`), prefetched }), null, 1)}\n`));
+      // 仅在快照与研判输入全部落盘成功后再更新 latest-dir，避免失败的 start 污染默认目录。
+      if (!explicitDir) writeFileSync(LATEST_DIR_FILE, `${dir}\n`);
       console.log(JSON.stringify(packOf(snap, { dir, batches, watch, dispatch }), null, 1));
     } else if (cmd === "review") {
       const files = args.filter((a) => !a.startsWith("--") && a !== opt("dir"));
@@ -324,6 +449,14 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
             d.results[i] = { tool: c.tool, ok: false, error: blocked };
             continue;
           }
+          // 执行 settle 前即时复核本机设备锁，防止预取与执行之间重新打开设备。
+          if (isSettle(c) && (!c.args?.environmentId || (snap.localEnvironmentId && c.args.environmentId === snap.localEnvironmentId))) {
+            const liveCheck = await deviceCheckLocal(c.args.threadId);
+            if (liveCheck && !liveCheck.verified) {
+              d.results[i] = { tool: c.tool, ok: false, error: `settle 前设备锁复核未通过：${liveCheck.reason}` };
+              continue;
+            }
+          }
           [d.results[i]] = await runCalls([{ label: `${d.title ?? d.threadId} #${i}`, ...c }], { allowSettle: isSettle(c), roundValidated: true });
           fresh.push([d.results[i], c]);
         }
@@ -340,13 +473,16 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
       let decisions = [];
       try { decisions = readJson(decisionsFile); } catch (e) { if (e.code !== "ENOENT") throw e; }
       const state = loadState();
+      if (state.lastRound?.snapshotAt && Date.parse(snap.generatedAt) < Date.parse(state.lastRound.snapshotAt)) {
+        throw new Error(`拒绝提交过期轮次：本轮快照 ${snap.generatedAt} 早于已记账水位 ${state.lastRound.snapshotAt}`);
+      }
       const alive = new Set((snap.environments ?? []).flatMap((e) => (e.candidates ?? []).map((c) => threadKey(e.environmentId, c.id))));
       validateMaintenance(snap, decisions);
       recordDecisions(state, decisions.filter((d) => alive.has(threadKey(d.environmentId, d.threadId))), { alive });
       commitRound(state, snap);
       saveState(state);
       const dispatchFile = opt("dispatch");
-      process.stdout.write(reportOf(snap, decisions, { dispatch: dispatchFile ? readJson(dispatchFile) : null }));
+      process.stdout.write(reportOf(snap, decisions, { dispatch: dispatchFile ? readJson(dispatchFile) : null, pendingHandoffs: state.pendingHandoffs }));
     } else {
       console.error("用法：node patrol-round.mjs start --self <id> | review <judge 输出…> | run | finish [--dispatch <文件>]  （均可加 --dir）");
       process.exitCode = 2;

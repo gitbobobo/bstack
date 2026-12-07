@@ -100,8 +100,11 @@ test("同池仓库共享空位；过期、在派与设备不适配的题目跳�
   const p = plan({ capacity: { environments: [env("e-pc", [1, 1], shared)] }, pool: { repos: { [MUS]: [entry("1")], [TMA]: [entry("9")] } } });
   assert.equal(p.picks.length, 1);
   const q = plan({
-    ledger: [{ at: new Date(NOW).toISOString(), event: "launched", repo: MUS, id: "2" }],
-    pool: { repos: { [MUS]: [entry("1", { checkedAt: "2026-10-01T00:00:00Z" }), entry("2"), entry("3", { devices: ["mini"] }), entry("4")] } },
+    ledger: [
+      { at: new Date(NOW).toISOString(), event: "launched", repo: MUS, id: "2" },
+      { at: new Date(NOW).toISOString(), event: "claimed", repo: MUS, id: "5" },
+    ],
+    pool: { repos: { [MUS]: [entry("1", { checkedAt: "2026-10-01T00:00:00Z" }), entry("2"), entry("3", { devices: ["mini"] }), entry("5"), entry("4")] } },
   });
   assert.deepEqual(q.picks.map((x) => x.entry.id), ["4"]);
 });
@@ -126,6 +129,9 @@ test("待交接优先占同池空位；剩余名额可派新题", () => {
   assert.ok(!auth.handoffPlan[0].slot, "等用户授权的交接即使有 launch 也不建线");
   assert.match(auth.handoffPlan[0].blocked, /授权/);
   assert.equal(auth.picks.length, 1, "等用户授权的交接不占池");
+  const wrongProj = plan({ handoffs: [h("e", { launch: { projectId: "wrong-proj", title: "t", message: "m" } })], pool: { repos: { [MUS]: [entry("1")] } } });
+  assert.ok(!wrongProj.handoffPlan[0].slot, "launch.projectId 与目标仓库项目不一致不得建线");
+  assert.match(wrongProj.handoffPlan[0].blocked, /projectId/);
 });
 
 test("出队前复核：不通过的题目不占空位，按 drop 与 recheck 分开", () => {

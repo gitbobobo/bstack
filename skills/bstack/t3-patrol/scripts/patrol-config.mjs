@@ -24,6 +24,13 @@ export const PATROL_MODEL = Object.freeze({
   options: Object.freeze({ thinking: "medium" }),
 });
 
+// 研判与补货子代理用低思考档位，避免高轮次推理膨胀；实现线程与故障恢复仍用 PATROL_MODEL。
+export const PATROL_SUBAGENT_MODEL = Object.freeze({
+  instanceId: "pi",
+  model: "cliproxyapi/deepseek-v4.1-flash",
+  options: Object.freeze({ thinking: "low" }),
+});
+
 export const configDir = (env = process.env) => env.BSTACK_CONFIG_DIR || join(homedir(), ".config", "bstack");
 
 const kind = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);

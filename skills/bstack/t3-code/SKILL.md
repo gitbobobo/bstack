@@ -20,6 +20,7 @@ T3 Code 的本地状态在 `~/.t3/` 下。会话、命令、消息等运行数�
 - `payload_json` 按 type 不同：`command_execution` 含 `input`/`output`/`exitCode`/`startedAt`/`completedAt`；`assistant_message`/`reasoning` 含正文文本。
 - 留存限制：约 87% 的 `command_execution` 只在 `output` 里存「Exited with code N」一行，`exitCode` 字段经常缺省，完整 stdout/stderr 不落库——判成败主要靠 output 文本里的退出码。
 - 委派任务的子代理是独立线程（命名形如 `thread:delegated-task:*`），查子代理活动按 `thread_id` 过滤即可。
+- **索引铁律**：`statev2.sqlite` 常达数十 GB。查 `orchestration_v2_projection_turn_items` **必须用精确等值** `WHERE thread_id = '<完整id>'`（命中 `(thread_id, type, status)` 或 `(thread_id, ordinal)` 索引，耗时 <10ms），严禁 `thread_id LIKE '%...%'`（触发全表扫，单条查询 5–7 分钟）。
 - Windows 上没有 sqlite3 CLI，用 Python 自带的 sqlite3 模块查库；查询稍长就写临时 .py 文件再跑，cmd 里内联 `python -c` 的引号容易翻车（exec 是 cmd，`&&` 连接而不是 `;`）。
 
 ## 常用查询

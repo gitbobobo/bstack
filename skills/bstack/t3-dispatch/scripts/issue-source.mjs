@@ -134,7 +134,7 @@ export function run(cmd, opts, { env = process.env, api } = {}) {
       return r;
     }
     case "render": {
-      const issue = src.show(call, { id: need("id") });
+      const issue = opts.issue ?? src.show(call, { id: need("id") });
       const reason = opts["reason-file"] ? readFileSync(opts["reason-file"], "utf8").replace(/^\uFEFF/, "") : null;
       const tpl = findTemplate(repoCfg.template, env);
       return { ref: issue.ref, template: tpl.path, message: renderMessage(tpl.text, src.sourceBlock({ projectId: issue.projectId, id: issue.id, reason })) };

@@ -3,7 +3,7 @@
 // 取代每轮现写的 MCP 客户端与 PR 抓取脚本。
 //
 // 用法：
-//   node patrol-evidence.mjs --thread <threadId>[@<environmentId>] ... [--items 30] [--chars 1500] [--after <position>] [--queue]
+//   node patrol-evidence.mjs --thread <threadId>[@<environmentId>] ... [--items 30] [--chars 1500] [--after <position>] [--queue] [--devices]
 //   node patrol-evidence.mjs --pr <owner/repo#N>[@<PR URL>] ...
 //   node patrol-evidence.mjs --from <快照|取证|台账|batch结果|dispatch-launch结果.json> [--select all|hot|failed]
 // 两种可以混用、各自重复。本机线程省略 @environmentId。
@@ -11,9 +11,13 @@
 //   task（首条用户消息原文）、activity（尾部条目，略去 reasoning；--after 从指定 position 往后读，用于读某条消息之后的活动）。
 // --queue 另给每条线程的排队项（全部分页、逐项全文）：queuedRunId、text，系统生成的 PR 状态通知标 prNotice（PR 号与 URL），
 //   供故障恢复「队列恢复」逐条判定；取消仍由巡检用 t3_queue 逐项执行。
+// --devices 另给每条线程的设备锁核查结果 deviceCheck（本机按精确 thread_id 走索引查库 <10ms，远端查尾部活动）：
+//   仅在确认存在目标线程成功的 device_list open=[] 且后续无新 device_open 时 verified:true；否则标明原因，供按结案门槛请目标线程核实。
 // PR 输出：快照里的判定字段，加 detail（PR 描述、最近一次 review 正文与行内意见、最近评论）。
 
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./patrol-config.mjs";
 import { call, connect, hasSession, NO_SESSION, pool } from "./t3-mcp.mjs";
@@ -60,7 +64,7 @@ export function threadInputs(data, select = "all") {
 }
 
 export function parseArgs(argv) {
-  const out = { threads: [], prs: [], from: [], select: "all", items: 30, chars: 1500, after: null, queue: false };
+  const out = { threads: [], prs: [], from: [], select: "all", items: 30, chars: 1500, after: null, queue: false, devices: false };
   for (let i = 0; i < argv.length; i++) {
     const [k, v] = [argv[i], argv[i + 1]];
     if (["--thread", "--pr", "--from", "--select", "--items", "--chars", "--after"].includes(k) && (!v || v.startsWith("--"))) throw new Error(`${k} 缺少值`);
@@ -72,6 +76,7 @@ export function parseArgs(argv) {
     else if (k === "--chars") (out.chars = Number(v)), i++;
     else if (k === "--after") (out.after = Number(v)), i++;
     else if (k === "--queue") out.queue = true;
+    else if (k === "--devices") out.devices = true;
     else throw new Error(`未知参数：${k}`);
   }
   for (const file of out.from) {
@@ -108,20 +113,190 @@ async function queueOf(threadId, scope) {
   return out;
 }
 
-async function threadEvidence(spec, { items, chars, after, queue }) {
+function parseDeviceListOpen(rawOutput) {
+  let obj = rawOutput;
+  if (typeof obj === "string") {
+    try { obj = JSON.parse(obj); } catch { return { ok: false, open: null }; }
+  }
+  if (obj && typeof obj === "object") {
+    if (Array.isArray(obj.open)) return { ok: true, open: obj.open };
+    if (obj.structuredContent && Array.isArray(obj.structuredContent.open)) return { ok: true, open: obj.structuredContent.open };
+    if (Array.isArray(obj.content)) {
+      for (const c of obj.content) {
+        if (typeof c?.text === "string") {
+          const parsed = parseDeviceListOpen(c.text);
+          if (parsed.ok) return parsed;
+        }
+      }
+    }
+  }
+  return { ok: false, open: null };
+}
+
+function summarizeDeviceEvents(events, { source, complete }) {
+  let deviceOpenCount = 0;
+  let deviceCloseCount = 0;
+  let deviceListCount = 0;
+  let lastList = null;
+  let openAfterLastList = false;
+  let pendingDeviceOp = false;
+  let filteredListSeen = false;
+  let scopeUnknownSeen = false;
+  for (const ev of events) {
+    const name = String(ev.toolName ?? "");
+    const status = String(ev.status ?? "");
+    const isList = /(?:^|__)device_list$/.test(name);
+    const isOpen = /(?:^|__)device_open$/.test(name);
+    const isClose = /(?:^|__)device_close$/.test(name);
+    if (!isList && !isOpen && !isClose) continue;
+    if (["pending", "running", "waiting"].includes(status)) pendingDeviceOp = true;
+    if (isOpen) {
+      deviceOpenCount++;
+      if (lastList) openAfterLastList = true;
+    } else if (isClose) {
+      deviceCloseCount++;
+    } else if (isList) {
+      deviceListCount++;
+      // 仅采信无截断、无 hostId 过滤、结果可完整结构化解析的 device_list：带 hostId 会漏掉其他宿主机上的锁。
+      const inputKnown = ev.input !== undefined && ev.input !== null && typeof ev.input === "object" && !Array.isArray(ev.input);
+      const hasHostFilter = inputKnown && ev.input.hostId != null && String(ev.input.hostId).trim() !== "";
+      if (hasHostFilter) {
+        filteredListSeen = true;
+        continue;
+      }
+      if (!inputKnown || ev.truncated) {
+        scopeUnknownSeen = true;
+        continue;
+      }
+      if (status === "completed" || !status) {
+        const parsed = parseDeviceListOpen(ev.output);
+        if (parsed.ok) {
+          lastList = { ref: ev.ref, at: ev.at ?? null, parseOk: true, openCount: parsed.open.length };
+          openAfterLastList = false;
+        }
+      }
+    }
+  }
+  const verified = Boolean(complete && lastList?.parseOk && lastList.openCount === 0 && !openAfterLastList && !pendingDeviceOp);
+  let reason = null;
+  if (!verified) {
+    if (!complete) reason = "未读到当前尾部，无法确认设备锁状态，需请目标线程执行 device_list 核实";
+    else if (pendingDeviceOp) reason = "存在未完成的设备工具调用，需等结束并复核 device_list";
+    else if (openAfterLastList) reason = "最近一次全量 device_list 后仍有新的 device_open，需请目标线程复核无参数 device_list 并关闭会话";
+    else if (lastList && lastList.parseOk && lastList.openCount > 0) reason = `目标线程最近全量 device_list 仍有 ${lastList.openCount} 个未关会话，需发消息请其 device_close 后复核`;
+    else if (filteredListSeen) reason = "仅见带 hostId 过滤的 device_list，未覆盖全部宿主机，需请目标线程执行无参数 device_list 核实";
+    else if (scopeUnknownSeen) reason = "尾部 activity 缺少 device_list 参数元数据或结果被截断，无法确认无过滤，需请目标线程执行无参数 device_list 核实";
+    else reason = `未见目标线程完整且无过滤的 device_list open=[] 回读（device_open=${deviceOpenCount}），按结案门槛需请目标线程执行无参数 device_list 核实`;
+  }
+  return {
+    source,
+    verified,
+    deviceOpenCount,
+    deviceCloseCount,
+    deviceListCount,
+    ...(lastList ? { lastDeviceList: lastList } : {}),
+    ...(openAfterLastList ? { openAfterLastList: true } : {}),
+    ...(verified ? { evidenceRef: `${source} ${lastList.ref} @${lastList.at ?? "?"} 全量 device_list open=[]，后续无新 device_open` } : { reason }),
+  };
+}
+
+let sqliteModPromise = null;
+async function loadSqlite() {
+  if (!sqliteModPromise) sqliteModPromise = import("node:sqlite").catch(() => null);
+  return sqliteModPromise;
+}
+
+// 本机线程按精确 thread_id 走 (thread_id, type, status) 索引查询（<10ms），杜绝 24GB 库上的 LIKE '%...%' 全表扫。
+export async function deviceCheckLocal(threadId, { dbPath } = {}) {
+  const file = dbPath ?? join(process.env.T3CODE_HOME || join(homedir(), ".t3"), "userdata", "statev2.sqlite");
+  if (!existsSync(file)) return null;
+  const mod = await loadSqlite();
+  if (!mod?.DatabaseSync) return null;
+  const db = new mod.DatabaseSync(file, { readOnly: true });
+  try {
+    const rows = db.prepare(
+      `SELECT ordinal, status, updated_at, payload_json
+       FROM orchestration_v2_projection_turn_items
+       WHERE thread_id = ? AND type = 'dynamic_tool'
+       ORDER BY ordinal ASC`,
+    ).all(threadId);
+    const events = [];
+    for (const r of rows) {
+      let p;
+      try { p = JSON.parse(r.payload_json); } catch { continue; }
+      const toolName = p?.toolName ?? p?.name ?? "";
+      if (!/(?:^|__)device_(?:list|open|close)$/.test(toolName)) continue;
+      events.push({ ref: `ordinal ${r.ordinal}`, at: r.updated_at?.slice(0, 19) ?? null, status: r.status, toolName, input: p.input ?? {}, output: p.output, truncated: false });
+    }
+    return summarizeDeviceEvents(events, { source: "local-db", complete: true });
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+export function deviceCheckFromActivity(items, { readToTail = true, threadId = null } = {}) {
+  const events = [];
+  for (const i of items ?? []) {
+    if (i.type !== "dynamic_tool") continue;
+    // 排除从父线程/上游继承的活动项，只采信目标线程自身的回读。
+    if (threadId && i.sourceThreadId && i.sourceThreadId !== threadId) continue;
+    const title = String(i.title ?? "");
+    let p = null;
+    if (typeof i.text === "string" && i.text.trim().startsWith("{")) {
+      try { p = JSON.parse(i.text); } catch {}
+    }
+    const toolName = p?.toolName ?? p?.name ?? title;
+    if (!/(?:^|__)device_(?:list|open|close)$/.test(toolName)) continue;
+    events.push({
+      ref: `pos ${i.position ?? i.pos ?? "?"}`,
+      at: i.updatedAt?.slice(0, 19) ?? i.at ?? null,
+      status: i.status,
+      toolName,
+      input: p && Object.hasOwn(p, "input") ? p.input : undefined,
+      output: p?.output,
+      truncated: Boolean(i.textTruncated || !p),
+    });
+  }
+  return summarizeDeviceEvents(events, { source: "mcp-activity", complete: readToTail });
+}
+
+export async function deviceCheckOf(threadId, environmentId, { localEnvironmentId = null, tailItems = null, readToTail = true, dbPath } = {}) {
+  const isLocal = !environmentId || (localEnvironmentId && environmentId === localEnvironmentId);
+  if (isLocal) {
+    const local = await deviceCheckLocal(threadId, { dbPath });
+    if (local) return local;
+  }
+  return deviceCheckFromActivity(tailItems ?? [], { readToTail, threadId });
+}
+
+export async function threadEvidence(spec, { items = 30, chars = 1500, after = null, queue = false, devices = false, localEnvironmentId = null } = {}) {
   const [threadId, environmentId] = splitAt(spec);
   const scope = environmentId ? { environmentId } : {};
   try {
-    const head = await call("t3_thread_read", { threadId, limit: 1, maxCharsPerItem: 6000, ...scope });
+    // 显式 afterPosition:-1 取首条用户消息（默认不传游标时 T3 从最新端倒序返回）。
+    const head = await call("t3_thread_read", { threadId, afterPosition: -1, limit: 1, maxCharsPerItem: 6000, ...scope });
     const t = head.thread;
     let start = after ?? Math.max(0, (t.itemCount ?? 0) - items * 2);
     const got = [];
+    const rawActivity = [];
+    let readToTail = false;
+    const activityChars = devices ? Math.max(chars, 4000) : chars;
     for (let guard = 0; guard < 10; guard++) {
-      const r = await call("t3_thread_read", { threadId, view: "activity", afterPosition: start, limit: 50, maxCharsPerItem: chars, ...scope });
+      const r = await call("t3_thread_read", { threadId, view: "activity", afterPosition: start, limit: 50, maxCharsPerItem: activityChars, ...scope });
+      rawActivity.push(...r.items);
       got.push(...r.items.filter((i) => i.type !== "reasoning"));
-      if (!r.hasMore || r.nextPosition == null) break;
+      if (!r.hasMore || r.nextPosition == null) {
+        readToTail = true;
+        break;
+      }
       start = r.nextPosition;
     }
+    const [queueItems, deviceCheck] = await Promise.all([
+      queue ? queueOf(threadId, scope) : null,
+      devices ? deviceCheckOf(threadId, environmentId, { localEnvironmentId, tailItems: rawActivity, readToTail: after == null && readToTail }) : null,
+    ]);
     return {
       threadId,
       environmentId,
@@ -139,7 +314,8 @@ async function threadEvidence(spec, { items, chars, after, queue }) {
       },
       recentRuns: (head.recentRuns ?? []).slice(0, 3).map((r) => ({ runId: r.runId, ordinal: r.ordinal, status: r.status, model: r.model, requestedAt: r.requestedAt, startedAt: r.startedAt, completedAt: r.completedAt })),
       task: clip(head.items.find((i) => i.type === "user_message")?.text, 6000),
-      ...(queue ? { queue: await queueOf(threadId, scope) } : {}),
+      ...(queue ? { queue: queueItems } : {}),
+      ...(devices ? { deviceCheck } : {}),
       activity: (after == null ? got.slice(-items) : got.slice(0, items)).map((i) => ({
         pos: i.position,
         at: i.updatedAt?.slice(0, 19),
@@ -154,7 +330,7 @@ async function threadEvidence(spec, { items, chars, after, queue }) {
   }
 }
 
-async function prEvidence(spec, { chars }) {
+export async function prEvidence(spec, { chars = 1500 } = {}) {
   const [pr, url] = splitAt(spec);
   try {
     return { pr, ...(await prDetailOf(pr, url, { chars: Math.min(chars, 800) })) };
@@ -166,7 +342,7 @@ async function prEvidence(spec, { chars }) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts.threads.length && !opts.prs.length && !opts.from.length) {
-    console.error("用法：node patrol-evidence.mjs [--from <JSON> --select all|hot|failed] [--thread <threadId>[@<environmentId>]] [--pr <owner/repo#N>[@<PR URL>]] ...");
+    console.error("用法：node patrol-evidence.mjs [--from <JSON> --select all|hot|failed] [--thread <threadId>[@<environmentId>]] [--pr <owner/repo#N>[@<PR URL>]] [--devices] ...");
     process.exit(2);
   }
   configurePr({ convergenceAudit: loadConfig().config.convergenceAudit });
@@ -177,7 +353,8 @@ async function main() {
       process.exit(2);
     }
     await connect("t3-patrol-evidence");
-    out.threads = await pool(opts.threads, 4, (s) => threadEvidence(s, opts));
+    const localEnvironmentId = opts.devices ? (await call("t3_environment_links", {}).catch(() => null))?.environmentId ?? null : null;
+    out.threads = await pool(opts.threads, 4, (s) => threadEvidence(s, { ...opts, localEnvironmentId }));
   }
   out.prs = await pool(opts.prs, 3, (s) => prEvidence(s, opts));
   console.log(JSON.stringify(out, null, 1));

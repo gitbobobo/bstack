@@ -4,9 +4,11 @@
 
 ## 输入与边界
 
-切片字段：`need`（仓库总库存缺口）、`target`/`stock`/`maxAgeHours`（库存有效期）、`devices`（仓库允许的设备别名）、`deviceGaps`（按出队顺序和设备偏好估算；本仓库一题占一席，不预留跨仓库共享池）、`deviceReviews`（待重核的 `ready` 题及待核设备）、`shortlist`（粗排后的候选，`pooled` 是题库里的旧结论，`threadMatch` 是标题线索）、`more`（表外候选数）、`excluded`（台账在派、暂缓或线程命中）、`parked`（未到重核期、来源也没更新的阻塞/待核结论，不重核）、`poolMissing`（题库有、准入列表已没有）、`ledgerStale`（台账在派但线程已不在未结列表，或认领未记线程）、`ledger`（本仓库台账）、`openThreads`、`commands`（全部命令用法）。
+切片字段：`need`（仓库总库存缺口）、`target`/`stock`/`maxAgeHours`（库存有效期）、`devices`（仓库允许的设备别名）、`deviceGaps`（按出队顺序和设备偏好估算；本仓库一题占一席，不预留跨仓库共享池）、`deviceReviews`（待重核的 `ready` 题及待核设备）、`poolRevision`（本次读取的题库 revision，直接用于首份补丁，不必先跑 `commands.pool`）、`deviceReviewEntries`（`deviceReviews` 对应的原题库条目全文）、`shortlist`（粗排后的候选，`pooled` 是题库里的旧结论，`threadMatch` 是标题线索）、`more`（表外候选数）、`excluded`（台账在派、暂缓或线程命中）、`parked`（未到重核期、来源也没更新的阻塞/待核结论，不重核）、`poolMissing`（题库有、准入列表已没有）、`ledgerStale`（台账在派但线程已不在未结列表，或认领未记线程）、`ledger`（本仓库台账）、`openThreads`、`commands`（全部命令用法）。
 
 你可以：读来源（`commands.list`/`show`）、读仓库源码与历史（只读，不检出、不安装、不跑重验证）、`t3_thread_search`/`t3_thread_read` 查重、对本仓库台账做 `release`/`record`、补齐本仓库标签、写本仓库题库。认领、发消息、建线程留给出队脚本。
+
+**单题预算（防深挖超时）**：先一次性读完仓库 `AGENTS.md`（若存在）；每条候选最多 1 次 `commands.show` ＋ 3 次定向只读查询（查远端 HEAD、关键路径或查重）。预算内仍无法确认源码/准入的直接写 `state:"pending"`、`deferredBy:"evidence"` 与最小 `nextCheck`，继续下一题；不读 `candidate-pool.mjs`/`dispatch-queue.mjs` 源码，不翻完整 PR 历史。
 
 ## 1. 对账
 
@@ -17,7 +19,7 @@
 
 ## 2. 研判
 
-先针对 `deviceGaps` 补货：从 `commands.pool` 读 `deviceReviews` 的原结论，按下方「切片与设备」重核；还有缺口就从 `shortlist` 研判新题。总量或设备仍缺时，用 `commands.list` 取表外候选，跳过仍在 `maxAgeHours` 内的 `ready`、`parked` 和已核项；过期的 `ready` 仍可研判。每条本轮只核一次；设备重核只更正旧题，不计作新增。
+先针对 `deviceGaps` 补货：直接从切片的 `deviceReviewEntries`（缺失时再跑 `commands.pool`）读 `deviceReviews` 的原结论，按下方「切片与设备」重核；还有缺口就从 `shortlist` 研判新题。总量或设备仍缺时，用 `commands.list` 取表外候选，跳过仍在 `maxAgeHours` 内的 `ready`、`parked` 和已核项；过期的 `ready` 仍可研判。每条本轮只核一次；设备重核只更正旧题，不计作新增。
 
 1. **摘要初筛，歧义补读**：明确单平台且不匹配 `devices`、已有明确阻塞的直接归类；准备入库的候选读全文（`show`），`needsInfo` 只是提示。带 `pooled` 的先执行它的 `nextCheck`，问题版本与源码相关路径未变就沿用旧结论。
 2. **准入**：按 [任务准入](admission.md) 核目标与价值、交付与验收、授权与可执行性；仅缺当前复现或门禁结果时按其「验证先行」形成可执行任务。审查循环的分级只管原 PR，不是派活门槛。
@@ -58,8 +60,8 @@
 ```
 
 - `threadTitle` 按 [t3-patrol 命名](../../t3-patrol/references/naming.md)；`reason` 与 `scope` 会进入任务书，写给执行线程看。
-- `ready` 必须带已核的 `source.head` 与相关 `paths`（远端 HEAD 用宿主 API 或 `git ls-remote` 取，本地 `origin/main` 只是缓存）；源码未核写 `source: null`，只能是 `pending` 或 `blocked`。
-- 用**形成该批结论时所读的** `commands.pool` revision，先跑 `commands.validate` 再 `commands.apply`。版本冲突时回读：重核中的旧题已出队、移除或变更时丢弃该条补丁，按当前状态重新研判；只把原条目未变的结论合并到新 revision。写锁占用报阻塞，保留原文件。
+- 校验规则：`ready` 必填 `source: { head, paths }`、`devices`（非空数组）和 `deferredBy: "capacity"|"priority"`；`blocked` 填 `deferredBy: "dependency"`；`pending` 填 `deferredBy: "evidence"`；源码未核写 `source: null` 且只能是 `pending`/`blocked`；`deviceExclusions` 的键不得与 `devices` 重叠；每条必填 `evidenceRefs`（非空数组）与 `nextCheck`。远端 HEAD 用宿主 API 或 `git ls-remote` 取。
+- 首份补丁直接用切片里的 `poolRevision`，直接写补丁文件后用一条命令跑 `commands.validate && commands.apply`。版本冲突时才跑 `commands.pool` 回读：重核中的旧题已出队、移除或变更时丢弃该条补丁，按当前状态重新研判；只把原条目未变的结论合并到新 revision。写锁占用报阻塞，保留原文件。
 - 每研判完一批就写一次，预算到点时已核的结论不丢。
 
 ## 4. 回报
