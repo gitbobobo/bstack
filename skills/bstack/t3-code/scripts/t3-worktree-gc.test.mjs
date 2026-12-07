@@ -454,11 +454,14 @@ test("定向快清理：已交付 HEAD 免联网，只检查明确目标", () =>
   const hook = join(tmp, "offline-hook.mjs");
   writeFileSync(hook, `import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-const original = cp.execFileSync;
-cp.execFileSync = function(cmd, args, opts) {
-  if (args.includes('fetch') || (args.includes('ls-files') && args.includes('-i'))) throw new Error('forbidden slow check');
-  return original.call(this, cmd, args, opts);
+const check = (args) => {
+  if (args.includes('fetch') || (args.includes('ls-files') && args.includes('-i')) || args.includes('--ignored=matching'))
+    throw new Error('forbidden slow check');
 };
+const origSync = cp.execFileSync;
+cp.execFileSync = function(cmd, args, opts) { check(args || []); return origSync.call(this, cmd, args, opts); };
+const origAsync = cp.execFile;
+cp.execFile = function(cmd, args, opts, cb) { check(args || []); return origAsync.call(this, cmd, args, opts, cb); };
 syncBuiltinESMExports();`);
   const out = execFileSync(process.execPath, ["--import", pathToFileURL(hook).href, SCRIPT,
     "--disposable", "--path", D.precious, "--delivered-head", sha], {
@@ -589,17 +592,20 @@ test("定向快清理 apply：删除临时凭据数据，复查期间新增提�
     writeFileSync(hook, `import cp from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-const original = cp.execFileSync;
+const origSync = cp.execFileSync;
+const origAsync = cp.execFile;
 let n = 0;
-cp.execFileSync = function(cmd, args, opts) {
-  if (args.includes('fetch') || (args.includes('ls-files') && args.includes('-i'))) throw new Error('forbidden slow check');
+const intercept = (args) => {
+  if (args.includes('fetch') || (args.includes('ls-files') && args.includes('-i')) || args.includes('--ignored=matching'))
+    throw new Error('forbidden slow check');
   if (${mutate} && args.includes('status') && ++n === 2) {
     fs.writeFileSync(${JSON.stringify(join(wt, "new-source.txt"))}, 'new work');
-    original('git', ['-C', ${JSON.stringify(wt)}, 'add', 'new-source.txt']);
-    original('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', '-C', ${JSON.stringify(wt)}, 'commit', '-m', 'new work']);
+    origSync('git', ['-C', ${JSON.stringify(wt)}, 'add', 'new-source.txt']);
+    origSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', '-C', ${JSON.stringify(wt)}, 'commit', '-m', 'new work']);
   }
-  return original.call(this, cmd, args, opts);
 };
+cp.execFileSync = function(cmd, args, opts) { intercept(args || []); return origSync.call(this, cmd, args, opts); };
+cp.execFile = function(cmd, args, opts, cb) { intercept(args || []); return origAsync.call(this, cmd, args, opts, cb); };
 syncBuiltinESMExports();`);
     const out = execFileSync(process.execPath, ["--import", pathToFileURL(hook).href, SCRIPT,
       "--disposable", "--path", wt, "--delivered-head", sha, "--apply"], {
@@ -657,6 +663,7 @@ import os from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
 if (${posixOccupants}) os.platform = () => 'darwin';
 const original = cp.execFileSync;
+const origAsync = cp.execFile;
 const artifactPath = ${JSON.stringify(join(wt, target))};
 let mutated = false;
 const record = (v) => fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(v) + '\\n');
@@ -664,18 +671,27 @@ for (const [name, stream] of [['stdout', process.stdout], ['stderr', process.std
   const write = stream.write.bind(stream);
   stream.write = (text, ...rest) => { record({stream: name, text: String(text)}); return write(text, ...rest); };
 }
-cp.execFileSync = function(cmd, args, opts) {
+cp.execFile = function(cmd, args, opts, cb) {
+  if (typeof opts === 'function') { cb = opts; opts = {}; }
+  if (${posixOccupants} && cmd === 'python3') {
+    queueMicrotask(() => cb(Object.assign(new Error('mocked no libproc'), { code: 'ENOENT' }), '', ''));
+    return {};
+  }
   record({cmd, args});
-  if (${posixOccupants} && cmd === 'lsof') return '';
+  if (${posixOccupants} && cmd === 'lsof') {
+    queueMicrotask(() => cb(null, '', ''));
+    return {};
+  }
   if (cmd === 'du') {
-    if (${duFail}) throw new Error('simulated du failure');
-    return '8\\tartifact\\n';
+    if (${duFail}) queueMicrotask(() => cb(new Error('simulated du failure'), '', 'simulated du failure'));
+    else queueMicrotask(() => cb(null, '8\\tartifact\\n', ''));
+    return {};
   }
   if (!mutated && cmd === 'git' && args.includes('--cached')) {
     mutated = true;
     ${mutation || ""}
   }
-  return original.call(this, cmd, args, opts);
+  return origAsync.call(this, cmd, args, opts, cb);
 };
 syncBuiltinESMExports();
 `);
@@ -866,4 +882,22 @@ test("外部临时工作树：扫描根之外的 detached 树按同一规则判�
     for (const d of [baseline, manual, join(root2, "anchor")]) if (existsSync(d)) git(["-C", mainRepo, "worktree", "remove", "--force", d]);
     git(["-C", mainRepo, "worktree", "prune"]);
   }
+});
+
+test("同步删除与回收站清扫：--sync-delete 不建回收站，--purge-build --apply 同步清空遗留回收站", () => {
+  const wt1 = join(group, "wt-sync-del");
+  git(["-C", mainRepo, "worktree", "add", "-b", "br-sync-del", wt1]);
+  const sha = git(["-C", wt1, "rev-parse", "HEAD"]);
+  const out = runGc(["--disposable", "--path", wt1, "--delivered-head", sha, "--sync-delete", "--apply"]);
+  assert.match(out, /^deleted\s.*wt-sync-del/m);
+  assert.ok(!existsSync(wt1));
+  assert.equal(git(["-C", mainRepo, "branch", "--list", "br-sync-del"]), "");
+
+  // 预置遗留回收站条目：--purge-build --apply 须同步清空，确保磁盘空间立即释放
+  const trash = join(t3home, ".worktree-gc-trash");
+  const leftover = join(trash, "leftover-tree");
+  mkdirSync(leftover, { recursive: true });
+  writeFileSync(join(leftover, "big.bin"), "data\n");
+  runGc(["--purge-build", "--apply"]);
+  assert.ok(!existsSync(leftover), "--purge-build --apply 应同步清空回收站");
 });

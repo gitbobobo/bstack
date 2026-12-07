@@ -20,93 +20,169 @@
 //   --disposable                         # T3 根内临时树：ignored 数据不扫描、可丢弃
 //   --delivered-head <完整SHA>            # 单目标快清理：调用者已核实交付的 HEAD，免联网
 //   --verify-budget-ms <毫秒>             # 交付验证共享截止窗口（默认 10000，单树最多 5000）
+//   --sync-delete                        # 强制同步并行删除文件，不走原子移入回收站 + 后台清扫
 //
 // 日常收尾用 --disposable --path ... --apply，不顺带全盘 GC 或先预演一遍。
-// 快清理覆盖下列 f/g：status 用 -unormal（仍覆盖 untracked=no），跳过 ignored
-// 检查；每仓库 fetch 一次。附精确已交付 HEAD 时只核对 HEAD，免 fetch/patch
-// 计算；删除前仍重查状态。所有模式交付验证限时，深度比较仅上游/默认分支，
-// 超时即止并保留树；已阻断的树默认不做后续联网。其余绑定/路径/源码防护不变。
+// 性能架构：
+//   - 纯 FS 解析工作树元数据（.git / commondir / HEAD / packed-refs / worktrees 注册表 /
+//     二进制 index 的 assume-unchanged、skip-worktree 与 gitlink 子模块），零冗余 git 启动；
+//   - 合并单次 git --no-optional-locks status --porcelain=v1 -z -unormal --no-renames
+//     [--ignored=matching]；良性目录段（node_modules/.build/target 等）整目录跳过不展开，
+//     只用纯 JS 遍历非良性 ignored 目录检出凭据与嵌套仓库；
+//   - 跨树并发扫描与跨仓库并发 fetch（--no-tags --no-recurse-submodules），同仓库共享单次
+//     fetch Promise；纯 FS 匹配 refs/remotes/origin/* 精确 tip 免 for-each-ref；
+//   - SQLite 复用只读连接 + PRAGMA data_version 变更检测 + 父目录 realpath 缓存 + 排序前缀索引；
+//   - POSIX 进程占用异步并行执行：Linux 优先直读 /proc，macOS 优先自检版 libproc，回退 lsof -n -P -w；
+//     删除复查按批共享占用快照，绑定线程已全终结的目录复查跳过重扫；
+//   - 默认 --apply 将待删工作树原子 rename 到 <T3CODE_HOME>/.worktree-gc-trash 后由分离后台进程并行
+//     unlink，并按仓库合并 worktree prune 与并行删分支；--purge-build --apply 与 --sync-delete 使用
+//     同步分片并行删除（--purge-build --apply 同时同步清空历史回收站，确保磁盘空间立即释放）。
 //
 // 环境变量 T3CODE_HOME 覆盖 ~/.t3（worktrees=<home>/worktrees、
 // 数据库=<home>/userdata/statev2.sqlite），主要给测试夹具用。
-//
-// 目录布局容忍两种：<root>/<工作树> 或 <root>/<分组名>/<工作树名>（分组名是
-// 原仓库目录名，如 ~/.t3/worktrees/musiver/t3code-abc123）。
-//
-// 回收条件——全部满足才删，任一不满足则 skip 并注明原因：
-//   a. 不是调用者自己所在的工作树（process.cwd() 的 realpath 不在其内）；
-//   b. 是 git 链接工作树（rev-parse 成功且 --git-dir 与 --git-common-dir 解析后
-//      不同；相同是独立 clone。非 git 目录/gitfile 失效标 not-a-worktree 只报告）；
-//   c. DB 里 worktreePath 等于该路径或后代路径的线程全部已终结（settledOverride='settled'、
-//      archived 或 deleted 任一；委派子线程的 settledOverride 永不写入，
-//      改看 subagents 表关联行是否全部终态）。有未终结线程则区分主线程/
-//      委派线程报告。零绑定允许回收，报告标 unbound；
-//   d. 未终结的绑定线程没有 queued/preparing/starting/running/waiting 状态
-//      的 run；已终结线程上的活跃 run 是 runs 投影滞留（子线程完工后状态
-//      偶发停更），按陈旧数据降级为备注不阻断；
-//   e. 数据库文件不存在或打不开：此根下所有工作树全部 skip，「数据库缺席，不做删除」；
-//   f. git status --porcelain -uall 为空（-uall 抗 status.showUntrackedFiles
-//      配置）；ignored 逐文件展开（ls-files -o -i -z）里没有命中「珍贵模式」
-//      的条目（status 把 ignored 目录折叠成一行，目录内凭据只能靠逐文件
-//      检出；命中前先过 BENIGN_DIR_SEGMENTS 良性目录段滤掉编译产物防误报，
-//      报告列名收敛到顶层条目、超 8 个截断）。*.properties 命中再过内容级
-//      豁免：整文件键都在工具链白名单（sdk.dir/ndk.dir/cmake.dir/flutter.*）
-//      的是 IDE 生成的 SDK 指针不是凭据，放行并进报告；其他键、不可解析行、
-//      读取失败一律维持阻断。嵌套 git 仓库同样阻断：
-//      普通嵌套仓库在 ls-files 里是尾斜杠边界条目，bare 仓库会被展开
-//      成文件（按 HEAD+objects/refs/config 同前缀特征识别）——其内部
-//      状态都无法评估；但落在良性目录段内的（.build/checkouts、Pods 等
-//      依赖检出）不算用户仓库，与珍贵命中走同一豁免。assume-unchanged/skip-worktree
-//      标记文件（ls-files -v 小写或 S）同样阻断——其本地修改对 status 隐身；
-//   g. HEAD 改动已在远端：HEAD 本身是某 refs/remotes/origin/* 的祖先，或
-//      git cherry 逐提交 patch 等价（rebase/单提交 squash 合并），或整支
-//      diff(base..HEAD) 的 patch-id 命中 base..ref 上某提交（多提交 squash
-//      合并），或对 base 无净改动。patch 等价只保证改动内容在远端，提交
-//      对象仍随删除丢弃——squash 工作流要的正是这一点。
-//      判定前先对该仓库跑一次 fetch --prune：远端跟踪引用只是本地缓存，
-//      远端删过分支后本地 ref 不除会让「已推送」误判；远端不可达整组 skip；
-//   h. 没有进程以它为 cwd（POSIX 用 lsof -d cwd -Fn；lsof 缺席时 Linux 退 /proc
-//      读 cwd 链接；非 Windows 上检查不可用仍是阻断原因——看不到占用无从
-//      归因）。例外：绑定线程全部终结时占用者只可能是已终结线程的残留
-//      进程（孤儿代理/模拟器/守护进程），降级为备注放行——干净且已推送的
-//      目录删掉只让残留进程 cwd 失效；未绑定目录里的占用无法归因
-//      （可能是闲逛进去的活线程），维持阻断。Windows 不做此检查，靠删除
-//      失败兜底。汇总行末报告「在用工作树」计数（c/d 命中的目录数）。
-//
-// 非 git 残留目录里有一类可删：整树只含占位/系统垃圾文件（T3 合并 PR 后删
-// 工作树留下的 .keep/.worktree-placeholder——文件自述「safe to delete」——
-// 以及 .DS_Store/Thumbs.db 等）的占位目录，同样过 self/绑定/run/占用检查后
-// 删除；含其他内容仍标 not-a-worktree 只报告。--apply 收尾顺带 rmdir 本轮
-// 删空的二层分组目录（rmdir 只删空目录，非空自然失败跳过）。
-//
-// 线程绑定/活跃 run/进程占用都可能在扫描期间变化：扫描阶段各取一份快照，
-// --apply 真正删除前会对该目录重拍快照并重查 git 状态（dirty/珍贵忽略/HEAD
-// 推送状态都可能被并发进程改写），复查一遍收窄 TOCTOU 窗口。
-// 残余窗口——线程恰在复查后复活或新绑定该目录——只能靠 T3 提供解绑/互斥
-// 接口才能彻底消除。
-//
-// 删除动作（仅 --apply）：重拍复查通过后先记分支名（symbolic-ref，detached
-// 记空），rmSync 递归删目录后 git --git-dir <gitCommonDir> worktree prune
-// 注销注册项（不用 worktree remove：spawn 超时会把数万文件的递归删除砍在
-// 半途，留下 tracked 全 D 的半删残留），再 git branch -d 兜底删本地分支
-//（改动已验证在远端的分支 -d 拒删时改用 -D——含 patch 等价与已推送未合入
-// 当前 HEAD 两种；失败保留并注明）。任何一步失败
-// 标 failed 继续下一个；绝不结束进程、绝不换更强硬的命令重试。
-//
-// 数据库只读打开：优先 node:sqlite 的 DatabaseSync(path,{readOnly:true})，
-// 退回 sqlite3 -readonly -json CLI，都不行视为数据库缺席。
 
-import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, lstatSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmdirSync,
+  statSync,
+} from "node:fs";
+import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
-import { homedir, platform } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { cpus, homedir, platform } from "node:os";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const req = createRequire(import.meta.url);
+const SELF_PATH = fileURLToPath(import.meta.url);
+const TRASH_DIR_NAME = ".worktree-gc-trash";
+
+// ---------- 并行分片删除（供后台回收站清扫、--sync-delete 与 --purge-build 共用） ----------
+// 全局信号量限制同时活跃的 fsp.rm 并发度（避免多棵树并发删除时 100+ 协程争抢单卷元数据锁）
+const MAX_RM_CONCURRENCY = 12;
+let activeRmWorkers = 0;
+const rmWaiters = [];
+async function withRmSlot(fn) {
+  if (activeRmWorkers >= MAX_RM_CONCURRENCY) {
+    await new Promise((r) => rmWaiters.push(r));
+  }
+  activeRmWorkers++;
+  try {
+    return await fn();
+  } finally {
+    activeRmWorkers--;
+    if (rmWaiters.length) rmWaiters.shift()();
+  }
+}
+
+async function parallelRm(dir, concurrency = 8) {
+  let st;
+  try {
+    st = await fsp.lstat(dir);
+  } catch (e) {
+    if (e?.code === "ENOENT") return;
+    throw e;
+  }
+  if (!st.isDirectory()) {
+    await withRmSlot(() => fsp.rm(dir, { force: true, maxRetries: 3, retryDelay: 200 }));
+    return;
+  }
+  const topEnts = await fsp.readdir(dir, { withFileTypes: true }).catch(() => null);
+  if (!topEnts) {
+    await withRmSlot(() => fsp.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }));
+    return;
+  }
+  const queue = [];
+  const secondLevelDirs = [];
+  for (const e of topEnts) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) {
+      const subEnts = await fsp.readdir(p, { withFileTypes: true }).catch(() => null);
+      if (subEnts && subEnts.length > 4) {
+        for (const se of subEnts) queue.push(join(p, se.name));
+        secondLevelDirs.push(p);
+        continue;
+      }
+    }
+    queue.push(p);
+  }
+  if (queue.length) {
+    let idx = 0;
+    const worker = async () => {
+      while (idx < queue.length) {
+        const target = queue[idx++];
+        await withRmSlot(() => fsp.rm(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
+  }
+  for (const p of secondLevelDirs) {
+    await fsp.rm(p, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+  }
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+}
+
+async function drainTrashDir(trashRoot) {
+  if (basename(trashRoot) !== TRASH_DIR_NAME) return;
+  let st;
+  try {
+    st = lstatSync(trashRoot);
+  } catch {
+    return;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) return;
+  let ents;
+  try {
+    ents = readdirSync(trashRoot);
+  } catch {
+    return;
+  }
+  if (ents.length) {
+    await runPool(ents, Math.min(8, ents.length), async (name) => {
+      try {
+        await parallelRm(join(trashRoot, name), 8);
+      } catch {}
+    });
+  }
+  try {
+    rmdirSync(trashRoot);
+  } catch {}
+}
+
+async function runPool(items, concurrency, fn) {
+  const results = new Array(items.length);
+  if (!items.length) return results;
+  let next = 0;
+  const n = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: n }, async () => {
+      while (next < items.length) {
+        const i = next++;
+        results[i] = await fn(items[i], i);
+      }
+    })
+  );
+  return results;
+}
+
+// 内部后台回收站清扫入口：必须早于参数校验与任何输出执行。
+if (process.argv[2] === "--reap-trash" && process.argv.length === 4) {
+  const trashRoot = resolve(process.argv[3]);
+  if (basename(trashRoot) !== TRASH_DIR_NAME) process.exit(2);
+  await drainTrashDir(trashRoot);
+  process.exit(0);
+}
 
 // ---------- 参数 ----------
 const args = process.argv.slice(2);
-const usage = "用法：node t3-worktree-gc.mjs [--apply] [--purge-build [--measure-size]] [--diagnose] [--root <dir>] [--no-external] [--path <dir> ...] [--disposable [--delivered-head <sha>]] [--verify-budget-ms <毫秒>]";
+const usage = "用法：node t3-worktree-gc.mjs [--apply] [--purge-build [--measure-size]] [--diagnose] [--root <dir>] [--no-external] [--path <dir> ...] [--disposable [--delivered-head <sha>]] [--verify-budget-ms <毫秒>] [--sync-delete]";
 let apply = false;
 let rootOverride = null;
 let purgeBuild = false;
@@ -116,6 +192,7 @@ let external = true;
 let disposable = false;
 let deliveredHead = null;
 let verifyBudgetMs = 10000;
+let syncDelete = false;
 const targetPaths = [];
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--apply") apply = true;
@@ -124,6 +201,7 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === "--diagnose") diagnose = true;
   else if (args[i] === "--no-external") external = false;
   else if (args[i] === "--disposable") disposable = true;
+  else if (args[i] === "--sync-delete") syncDelete = true;
   else if (args[i] === "--verify-budget-ms") {
     const v = args[++i];
     if (!v || !/^\d+$/.test(v) || !Number.isSafeInteger(Number(v)) || Number(v) <= 0) {
@@ -168,46 +246,75 @@ if (deliveredHead && (!disposable || targetPaths.length !== 1 || !/^(?:[a-f0-9]{
 const t3Home = process.env.T3CODE_HOME || join(homedir(), ".t3");
 const scanRoot = resolve(rootOverride ?? join(t3Home, "worktrees"));
 const dbPath = join(t3Home, "userdata", "statev2.sqlite");
+const trashRoot = join(t3Home, TRASH_DIR_NAME);
 const isWindows = platform() === "win32";
 const managedRoot = resolve(t3Home, "worktrees");
+const WORKER_CONCURRENCY = Math.max(4, Math.min(cpus().length, 8));
 
-// ---------- 工具 ----------
+// ---------- 异步命令执行 ----------
 // 数组传参，禁止拼 shell 字符串；失败不抛异常，由调用处按保守策略处理。
 const progress = (text) => console.error(`[进度] ${text}`);
 function shErr(cmd, argv, opts = {}) {
   const started = performance.now();
   const heavy = ["du", "lsof"].includes(cmd) || argv.some((a) => ["status", "ls-files", "fetch", "submodule", "cherry", "patch-id", "diff", "log", "for-each-ref", "merge-base"].includes(a));
-  const label = `${cmd} ${argv.join(" ")}`;
+  const label = opts.label ?? `${cmd} ${argv.join(" ")}`;
   if (heavy) progress(`开始 ${label}`);
   const done = (result) => {
     const ms = Math.round(performance.now() - started);
     if (heavy || ms >= 1000) progress(`${result} ${label}（${ms}ms）`);
   };
-  try {
-    const out = execFileSync(cmd, argv, {
-      encoding: "utf8",
-      timeout: opts.timeout ?? 15000,
-      maxBuffer: opts.maxBuffer ?? 16 * 1024 * 1024, // 默认 1MB 太小，status/ref 列表在巨型仓库会超限
-      input: opts.input, // 透传 stdin（git patch-id 读标准输入）；stdio[0] 必须 pipe 才生效
-      stdio: [opts.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
-      cwd: opts.cwd,
-      env: opts.env ? { ...process.env, ...opts.env } : process.env,
-    });
-    done("完成");
-    return { ok: true, out: out.trim(), err: "" };
-  } catch (e) {
-    done(`失败 ${e.code ?? e.status ?? "unknown"}${e.signal ? ` signal=${e.signal}` : ""}`);
-    return { ok: false, out: "", timedOut: e.code === "ETIMEDOUT", err: String(e.stderr?.toString() || e.message).trim() };
-  }
+  return new Promise((res) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      res(val);
+    };
+    let child;
+    try {
+      child = execFile(
+        cmd,
+        argv,
+        {
+          encoding: "utf8",
+          timeout: opts.timeout ?? 15000,
+          maxBuffer: opts.maxBuffer ?? 16 * 1024 * 1024,
+          cwd: opts.cwd,
+          env: opts.env ? { ...process.env, ...opts.env } : process.env,
+          windowsHide: true,
+        },
+        (err, stdout, stderr) => {
+          if (!err) {
+            done("完成");
+            finish({ ok: true, out: String(stdout ?? "").trim(), err: "" });
+            return;
+          }
+          const timedOut = err.code === "ETIMEDOUT" || Boolean(err.killed && err.signal);
+          done(`失败 ${err.code ?? err.status ?? "unknown"}${err.signal ? ` signal=${err.signal}` : ""}`);
+          finish({
+            ok: false,
+            out: "",
+            timedOut,
+            err: String(stderr || err.stderr || err.message || "").trim(),
+          });
+        }
+      );
+      if (child?.stdin) {
+        if (opts.input !== undefined) child.stdin.end(opts.input);
+        else child.stdin.end();
+      }
+    } catch (e) {
+      done(`失败 ${e.code ?? e.status ?? "unknown"}`);
+      finish({ ok: false, out: "", timedOut: e.code === "ETIMEDOUT", err: String(e.stderr || e.message || "").trim() });
+    }
+  });
 }
-const sh = (cmd, argv, opts = {}) => {
-  const r = shErr(cmd, argv, opts);
+const sh = async (cmd, argv, opts = {}) => {
+  const r = await shErr(cmd, argv, opts);
   return r.ok ? r.out : null;
 };
 
-// 忽略文件里的「珍贵模式」：凭据类文件类型，命中任何路径段即阻断删除
-//（大小写不敏感）。node_modules / 构建产物这类 ignored 不命中，照常可删、
-// 条目名截断列进报告。
+// ---------- 珍贵忽略文件模式 ----------
 const PRECIOUS_PATTERNS = [
   // 环境变量与常藏凭据的配置
   ".env*",
@@ -260,17 +367,11 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const PRECIOUS_RE = PRECIOUS_PATTERNS.map(
   (p) => new RegExp(`^${p.split("*").map(escapeRe).join(".*")}$`, "i")
 );
-// 路径子串模式：多段组合的凭据位置（单段模式表达不了的）
 const PRECIOUS_SUBSTRINGS = [".config/gh/", ".config/gcloud/"];
 const isPrecious = (p) =>
   p.split("/").some((seg) => seg && PRECIOUS_RE.some((re) => re.test(seg))) ||
   PRECIOUS_SUBSTRINGS.some((s) => p.includes(s));
 
-// *.properties 珍贵命中的内容级豁免：Android/Flutter 工具链生成的
-// local.properties 只写 SDK 路径与版本元数据（sdk.dir 等），没有凭据。
-// 逐文件读内容——全部键落在白名单才豁免；出现任何其他键（key.properties
-// 的 storePassword、gradle.properties 的口令项）、不可解析行、读取失败、
-// 超限或非普通文件，一律维持珍贵判定（失败方向永远是阻断）。
 const BENIGN_PROPERTIES_KEYS = new Set([
   "sdk.dir",
   "ndk.dir",
@@ -284,7 +385,6 @@ const BENIGN_PROPERTIES_KEYS = new Set([
   "flutter.compilesdkversion",
   "flutter.ndkversion",
 ]);
-// 奇数个结尾反斜杠 = properties 续行，下一行是值的一部分不是键
 const endsContinuation = (s) => {
   let n = 0;
   for (let i = s.length - 1; i >= 0 && s[i] === "\\"; i--) n++;
@@ -320,15 +420,11 @@ function propertiesBenign(abs) {
   return true;
 }
 
-// 良性目录段：路径任一段命中即跳过珍贵匹配——build/target 等产物目录里的
-// 编译输出（如 **/Credentials.class）会误中 *credential* 之类模式。
-// 已知取舍：被丢进产物目录的凭据（tmp/secrets.env 之类）会被滤过——
-// 不加这层过滤的话 node_modules 里的类凭据文件名会让所有 JS 工作树不可删。
 const BENIGN_DIR_SEGMENTS = [
   "node_modules",
   "dist",
   "build",
-  ".build", // SwiftPM 构建目录：checkouts/repositories 里是真实但可重建的依赖检出
+  ".build",
   "target",
   "out",
   "coverage",
@@ -340,13 +436,13 @@ const BENIGN_DIR_SEGMENTS = [
   "artifacts",
   "tmp",
   "temp",
-  ".tmp", // 变体：musiver 用它放 app-store-derived（Xcode 派生数据克隆）
+  ".tmp",
   "vendor",
-  "pods", // CocoaPods 检出
-  "carthage", // Carthage/Checkouts 检出
-  "sourcepackages", // DerivedData 下的 SwiftPM checkout 区
+  "pods",
+  "carthage",
+  "sourcepackages",
   "deriveddata",
-  "checkouts", // SwiftPM/Carthage 依赖检出目录的通用名
+  "checkouts",
   "bower_components",
   ".venv",
   "venv",
@@ -358,10 +454,6 @@ const BENIGN_DIR_SEGMENTS = [
 const BENIGN_SET = new Set(BENIGN_DIR_SEGMENTS.map((s) => s.toLowerCase()));
 const hasBenignSegment = (p) => p.split("/").some((seg) => seg && BENIGN_SET.has(seg.toLowerCase()));
 
-// 非 git 残留里的占位目录白名单：T3 合并 PR 后会删掉工作树并写
-// .keep/.worktree-placeholder 维持线程 cwd（文件自述 safe to delete）；
-// .DS_Store/Thumbs.db 等是系统浏览副产物。整树逐条目递归命中白名单（或为空）
-// 才算占位目录；出现任何其他文件即放弃，维持 not-a-worktree 只报告。
 const PLACEHOLDER_NAMES = new Set([
   ".keep",
   ".worktree-placeholder",
@@ -379,21 +471,22 @@ function placeholderOnly(dir) {
     try {
       ents = readdirSync(d, { withFileTypes: true });
     } catch {
-      return false; // 读不了的目录不当占位目录
+      return false;
     }
     for (const e of ents) {
       if (++seen > 2000) return false;
       if (e.isDirectory()) {
-        stack.push(join(d, e.name)); // 目录本身不豁免——进去看内容
+        stack.push(join(d, e.name));
         continue;
       }
-      if (!e.isFile()) return false; // symlink/FIFO 等一律不删
+      if (!e.isFile()) return false;
       if (!PLACEHOLDER_NAMES.has(e.name.toLowerCase())) return false;
     }
   }
   return true;
 }
 
+// ---------- 路径工具与 realpath 缓存 ----------
 const norm = (p) => resolve(p).replace(/[\\/]+$/, "");
 const tryReal = (p) => {
   try {
@@ -404,79 +497,506 @@ const tryReal = (p) => {
 };
 const inside = (child, parent) => child === parent || child.startsWith(parent + sep);
 
-// ---------- 数据库（只读） ----------
-// 返回 { all(sql) } 或 null（文件缺席/两种后端都打不开）。查询一律无参数，
-// worktreePath 匹配放到 JS 侧做，CLI 兜底也能复用同一组 SQL。
-function openDb() {
-  if (!existsSync(dbPath)) return null;
+// 父目录级 realpath + 目录项缓存：按唯一父目录只读一次 readdir，
+// 避免对数据库里数千条已删除历史工作树逐条 lstatSync / realpathSync。
+const parentRealCache = new Map();
+const parentDirEntsCache = new Map(); // parentReal → Map<name, isSymlink> | null
+function cachedParentReal(dir) {
+  let v = parentRealCache.get(dir);
+  if (v === undefined) {
+    v = tryReal(dir);
+    parentRealCache.set(dir, v);
+  }
+  return v;
+}
+function cachedDirEnts(dir) {
+  let v = parentDirEntsCache.get(dir);
+  if (v === undefined) {
+    try {
+      v = new Map();
+      for (const e of readdirSync(dir, { withFileTypes: true })) v.set(e.name, e.isSymbolicLink());
+    } catch {
+      v = null;
+    }
+    parentDirEntsCache.set(dir, v);
+  }
+  return v;
+}
+function fastTryReal(p) {
+  const n = norm(p);
+  const parent = dirname(n);
+  if (parent === n) return tryReal(n);
+  const pReal = cachedParentReal(parent);
+  if (pReal === null) return null;
+  const name = basename(n);
+  const ents = cachedDirEnts(pReal);
+  if (ents) {
+    const isLink = ents.get(name);
+    if (isLink === undefined) return pReal !== parent ? join(pReal, name) : null;
+    const candidate = join(pReal, name);
+    return isLink ? tryReal(candidate) : candidate;
+  }
+  const candidate = join(pReal, name);
+  try {
+    const st = lstatSync(candidate);
+    return st.isSymbolicLink() ? tryReal(candidate) : candidate;
+  } catch {
+    return null;
+  }
+}
+
+// ---------- 纯 FS Git 元数据与索引解析 ----------
+function isPathInsideGitRepo(dir) {
+  let cur = resolve(dir);
+  while (true) {
+    if (existsSync(join(cur, ".git"))) return true;
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+const scanRootInGitRepo = isPathInsideGitRepo(scanRoot);
+
+function parseHeadText(headRaw) {
+  const trimmed = headRaw.trim();
+  if (trimmed.startsWith("ref: refs/heads/")) {
+    return { branch: trimmed.slice("ref: refs/heads/".length), headRef: trimmed.slice(5).trim(), detachedSha: null };
+  }
+  if (trimmed.startsWith("ref: ")) {
+    return { branch: null, headRef: trimmed.slice(5).trim(), detachedSha: null };
+  }
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(trimmed)) {
+    return { branch: null, headRef: null, detachedSha: trimmed.toLowerCase() };
+  }
+  return { branch: null, headRef: null, detachedSha: null };
+}
+
+// 纯 FS 读取工作树 .git / commondir / HEAD，仅在特殊结构时回退 git 命令。
+async function inspectGitDir(dir, { allowUpward = false } = {}) {
+  const dotGit = join(dir, ".git");
+  let st;
+  try {
+    st = lstatSync(dotGit);
+  } catch {
+    if (!allowUpward && !scanRootInGitRepo) return null;
+    const gitDirOut = await sh("git", ["-C", dir, "rev-parse", "--git-dir"]);
+    if (gitDirOut === null) return null;
+    const [branch, commonOut] = await Promise.all([
+      sh("git", ["-C", dir, "symbolic-ref", "-q", "--short", "HEAD"]),
+      sh("git", ["-C", dir, "rev-parse", "--git-common-dir"]),
+    ]);
+    const gitDir = tryReal(resolve(dir, gitDirOut)) ?? resolve(dir, gitDirOut);
+    const gitCommon = tryReal(resolve(dir, commonOut ?? gitDirOut)) ?? resolve(dir, commonOut ?? gitDirOut);
+    return { gitDir, gitCommon, branch, isLinked: gitDir !== gitCommon };
+  }
+
+  if (st.isDirectory()) {
+    if (!existsSync(join(dotGit, "HEAD")) || !existsSync(join(dotGit, "objects"))) return null;
+    const gitDir = tryReal(dotGit) ?? resolve(dotGit);
+    let branch = null;
+    try {
+      branch = parseHeadText(readFileSync(join(gitDir, "HEAD"), "utf8")).branch;
+    } catch {}
+    return { gitDir, gitCommon: gitDir, branch, isLinked: false };
+  }
+
+  if (st.isFile()) {
+    let text;
+    try {
+      text = readFileSync(dotGit, "utf8");
+    } catch {
+      return null;
+    }
+    const m = /^gitdir:\s*(.+)$/m.exec(text);
+    if (!m) return null;
+    const rawGitDir = resolve(dir, m[1].trim());
+    const headPath = join(rawGitDir, "HEAD");
+    if (!existsSync(headPath)) return null;
+    let rawCommon = rawGitDir;
+    const commondirPath = join(rawGitDir, "commondir");
+    if (existsSync(commondirPath)) {
+      try {
+        const relCommon = readFileSync(commondirPath, "utf8").trim();
+        if (relCommon) rawCommon = resolve(rawGitDir, relCommon);
+      } catch {
+        return null;
+      }
+    }
+    if (!existsSync(join(rawCommon, "objects")) && !existsSync(join(rawCommon, "HEAD"))) return null;
+    const gitDir = tryReal(rawGitDir) ?? rawGitDir;
+    const gitCommon = tryReal(rawCommon) ?? rawCommon;
+    let branch = null;
+    try {
+      branch = parseHeadText(readFileSync(headPath, "utf8")).branch;
+    } catch {}
+    return { gitDir, gitCommon, branch, isLinked: gitDir !== gitCommon };
+  }
+
+  // .git 是符号链接等少见情况：回退 git 命令
+  const gitDirOut = await sh("git", ["-C", dir, "rev-parse", "--git-dir"]);
+  if (gitDirOut === null) return null;
+  const [branch, commonOut] = await Promise.all([
+    sh("git", ["-C", dir, "symbolic-ref", "-q", "--short", "HEAD"]),
+    sh("git", ["-C", dir, "rev-parse", "--git-common-dir"]),
+  ]);
+  const gitDir = tryReal(resolve(dir, gitDirOut)) ?? resolve(dir, gitDirOut);
+  const gitCommon = tryReal(resolve(dir, commonOut ?? gitDirOut)) ?? resolve(dir, commonOut ?? gitDirOut);
+  return { gitDir, gitCommon, branch, isLinked: gitDir !== gitCommon };
+}
+
+const packedRefsCache = new Map(); // gitCommon → { sig, map }
+function getPackedRefs(gitCommon) {
+  const p = join(gitCommon, "packed-refs");
+  let st;
+  try {
+    st = statSync(p);
+  } catch {
+    packedRefsCache.delete(gitCommon);
+    return null;
+  }
+  const sig = `${st.ino}:${st.size}:${st.mtimeMs}`;
+  const cached = packedRefsCache.get(gitCommon);
+  if (cached && cached.sig === sig) return cached.map;
+  const map = new Map();
+  try {
+    const text = readFileSync(p, "utf8");
+    for (const line of text.split("\n")) {
+      if (!line || line[0] === "#" || line[0] === "^") continue;
+      const sp = line.indexOf(" ");
+      if (sp > 0) map.set(line.slice(sp + 1).trim(), line.slice(0, sp).toLowerCase());
+    }
+  } catch {
+    return null;
+  }
+  packedRefsCache.set(gitCommon, { sig, map });
+  return map;
+}
+
+function readLooseRef(baseDir, refName) {
+  try {
+    const t = readFileSync(join(baseDir, refName), "utf8").trim();
+    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(t)) return t.toLowerCase();
+  } catch {}
+  return null;
+}
+
+async function resolveHeadSha(dir, gitDir, gitCommon) {
+  try {
+    const headRaw = readFileSync(join(gitDir, "HEAD"), "utf8");
+    const parsed = parseHeadText(headRaw);
+    if (parsed.detachedSha) return parsed.detachedSha;
+    if (parsed.headRef) {
+      const loose = readLooseRef(gitCommon, parsed.headRef) ?? readLooseRef(gitDir, parsed.headRef);
+      if (loose) return loose;
+      const packed = getPackedRefs(gitCommon)?.get(parsed.headRef);
+      if (packed) return packed;
+    }
+  } catch {}
+  const out = await sh("git", ["--no-optional-locks", "-C", dir, "rev-parse", "HEAD"]);
+  return out ? out.toLowerCase() : null;
+}
+
+// 收集 refs/remotes/origin/* 精确 SHA 集合（用于免 for-each-ref 快速命中）。
+// 仅用于正命中；未命中时一律回退 git for-each-ref（覆盖祖先提交与 reftable 后端）。
+function readOriginTipShas(gitCommon) {
+  const shas = new Set();
+  const packed = getPackedRefs(gitCommon);
+  if (packed) {
+    for (const [ref, sha] of packed) {
+      if (ref.startsWith("refs/remotes/origin/")) shas.add(sha);
+    }
+  }
+  const originDir = join(gitCommon, "refs", "remotes", "origin");
+  if (existsSync(originDir)) {
+    const stack = [originDir];
+    while (stack.length) {
+      const d = stack.pop();
+      let ents;
+      try {
+        ents = readdirSync(d, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of ents) {
+        const p = join(d, e.name);
+        if (e.isDirectory()) {
+          stack.push(p);
+        } else if (e.isFile() && e.name !== "HEAD") {
+          try {
+            const t = readFileSync(p, "utf8").trim();
+            if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(t)) shas.add(t.toLowerCase());
+          } catch {}
+        }
+      }
+    }
+  }
+  return shas;
+}
+
+// 解析 <gitCommon>/config 检查 origin 远端配置与 sshCommand（纯 FS 缓存；含 include/includeIf 时回退 git）。
+const gitConfigCache = new Map(); // gitCommon → { hasOrigin, hasInclude, hasSha256, hasSshCmd }
+let globalGitConfigInfo = undefined; // { hasInclude, hasSshCmd } | null
+function readGlobalGitConfigInfo() {
+  if (globalGitConfigInfo !== undefined) return globalGitConfigInfo;
+  if (process.env.GIT_CONFIG_GLOBAL || process.env.GIT_CONFIG_SYSTEM || process.env.GIT_CONFIG_PARAMETERS || process.env.GIT_CONFIG_COUNT) {
+    globalGitConfigInfo = null;
+    return null;
+  }
+  const paths = [join(homedir(), ".gitconfig"), join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "git", "config")];
+  let hasInclude = false;
+  let hasSshCmd = false;
+  for (const p of paths) {
+    if (!existsSync(p)) continue;
+    try {
+      const text = readFileSync(p, "utf8");
+      if (/^\s*\[include(?:If\b[^\]]*)?\]/im.test(text)) hasInclude = true;
+      if (/^\s*sshcommand\s*=/im.test(text)) hasSshCmd = true;
+    } catch {
+      globalGitConfigInfo = null;
+      return null;
+    }
+  }
+  globalGitConfigInfo = { hasInclude, hasSshCmd };
+  return globalGitConfigInfo;
+}
+
+function parseLocalGitConfig(gitCommon) {
+  let cached = gitConfigCache.get(gitCommon);
+  if (cached) return cached;
+  let text;
+  try {
+    text = readFileSync(join(gitCommon, "config"), "utf8");
+  } catch {
+    return null;
+  }
+  const hasInclude = /^\s*\[include(?:If\b[^\]]*)?\]/im.test(text);
+  const hasSha256 = /^\s*objectformat\s*=\s*sha256\b/im.test(text);
+  const hasSshCmd = /^\s*sshcommand\s*=/im.test(text);
+  let inOrigin = false;
+  let hasOrigin = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line[0] === "#" || line[0] === ";") continue;
+    if (line[0] === "[") {
+      inOrigin = /^\[remote\s+"origin"\]$/i.test(line);
+      continue;
+    }
+    if (inOrigin && /^url\s*=/i.test(line)) {
+      hasOrigin = true;
+      break;
+    }
+  }
+  cached = { hasOrigin, hasInclude, hasSha256, hasSshCmd };
+  gitConfigCache.set(gitCommon, cached);
+  return cached;
+}
+
+// 纯 JS 解析 Git index（v2/v3，SHA-1）检查 assume-unchanged / skip-worktree / gitlink 子模块。
+// 遇到 v4、SHA-256、split-index (link)、sparse-index (sdir) 或任何结构异常时返回 null，
+// 由调用方无缝回退 git ls-files -s -v -z。
+function parseGitIndexFast(gitDir, gitCommon) {
+  const cfg = parseLocalGitConfig(gitCommon);
+  if (cfg?.hasSha256) return null;
+  let buf;
+  try {
+    buf = readFileSync(join(gitDir, "index"));
+  } catch {
+    return null;
+  }
+  if (buf.length < 32) return null;
+  if (buf[0] !== 0x44 || buf[1] !== 0x49 || buf[2] !== 0x52 || buf[3] !== 0x43) return null; // "DIRC"
+  const ver = buf.readUInt32BE(4);
+  if (ver !== 2 && ver !== 3) return null;
+  const count = buf.readUInt32BE(8);
+  const flagged = [];
+  const subs = new Set();
+  let off = 12;
+  const limit = buf.length - 20;
+  for (let i = 0; i < count; i++) {
+    if (off + 62 > limit) return null;
+    const mode = buf.readUInt32BE(off + 24);
+    const flags = buf.readUInt16BE(off + 60);
+    const assumeUnchanged = (flags & 0x8000) !== 0;
+    const extended = ver >= 3 && (flags & 0x4000) !== 0;
+    let skipWorktree = false;
+    let nameStart = off + 62;
+    if (extended) {
+      if (off + 64 > limit) return null;
+      const extFlags = buf.readUInt16BE(off + 62);
+      skipWorktree = (extFlags & 0x4000) !== 0;
+      nameStart = off + 64;
+    }
+    const nameLen = flags & 0x0fff;
+    let nul;
+    if (nameLen < 0x0fff) {
+      nul = nameStart + nameLen;
+      if (nul >= limit || buf[nul] !== 0) return null;
+    } else {
+      nul = buf.indexOf(0, nameStart);
+      if (nul < 0 || nul >= limit) return null;
+    }
+    if (assumeUnchanged || skipWorktree || mode === 0o160000) {
+      const p = buf.toString("utf8", nameStart, nul);
+      if (assumeUnchanged || skipWorktree) flagged.push(p);
+      if (mode === 0o160000) subs.add(p);
+    }
+    off += ((nul - off) + 8) & ~7;
+  }
+  while (off < limit) {
+    if (off + 8 > limit) return null;
+    const sig = buf.toString("ascii", off, off + 4);
+    const sz = buf.readUInt32BE(off + 4);
+    if (sig === "link" || sig === "sdir") return null;
+    off += 8 + sz;
+  }
+  if (off !== limit) return null;
+  return { flagged, subs: [...subs] };
+}
+
+// ---------- 数据库（只读，复用连接 + data_version 变更检测） ----------
+let dbHandle = null; // { kind: 'node'|'cli', db?, fileSig, dataVersion?, cachedSnap?, close? }
+
+function statDbSig() {
+  try {
+    const s = statSync(dbPath);
+    let walSig = "";
+    try {
+      const w = statSync(`${dbPath}-wal`);
+      walSig = `|${w.size}:${w.mtimeMs}`;
+    } catch {}
+    return `${s.ino}:${s.size}:${s.mtimeMs}${walSig}`;
+  } catch {
+    return null;
+  }
+}
+
+async function openDbHandle() {
+  const sig = statDbSig();
+  if (!sig) {
+    if (dbHandle?.db) try { dbHandle.db.close(); } catch {}
+    dbHandle = null;
+    return null;
+  }
+  // 文件被替换/重写（inode 或主文件变化）时重开连接
+  if (dbHandle?.kind === "node") {
+    const mainSig = sig.split("|")[0];
+    if (dbHandle.mainSig === mainSig) return dbHandle;
+    try { dbHandle.db.close(); } catch {}
+    dbHandle = null;
+  }
   try {
     const { DatabaseSync } = req("node:sqlite");
     const d = new DatabaseSync(dbPath, { readOnly: true });
-    return { all: (sql) => d.prepare(sql).all() };
-  } catch {}
-  if (sh("sqlite3", ["--version"]) !== null) {
-    return {
-      all: (sql) => {
-        const r = shErr("sqlite3", ["-readonly", "-json", dbPath, sql]);
-        if (!r.ok) throw new Error(`sqlite3 查询失败：${r.err}`);
+    const stmtThreads = d.prepare(
+      `SELECT thread_id, title, archived_at, deleted_at, payload_json
+       FROM orchestration_v2_projection_threads
+       WHERE instr(payload_json, '"worktreePath"') > 0
+         AND payload_json NOT LIKE '%"worktreePath":null%'`
+    );
+    const stmtRuns = d.prepare(
+      `SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs
+       WHERE status IN ('queued','preparing','starting','running','waiting')`
+    );
+    const stmtVer = d.prepare("PRAGMA data_version");
+    let hasSubagentsTable = false;
+    try {
+      d.prepare("SELECT 1 FROM orchestration_v2_projection_subagents LIMIT 1").get();
+      hasSubagentsTable = true;
+    } catch {}
+    dbHandle = {
+      kind: "node",
+      db: d,
+      mainSig: sig.split("|")[0],
+      dataVersion: null,
+      cachedSnap: null,
+      allThreads: () => stmtThreads.all(),
+      lookupSubs: (ids) => {
+        if (!hasSubagentsTable || !ids.length) return [];
+        const out = [];
+        // 分批按 child_thread_id / provider_thread_id 索引直查，避免 26GB 库全表扫描 subagents
+        for (let i = 0; i < ids.length; i += 200) {
+          const chunk = ids.slice(i, i + 200);
+          const ph = chunk.map(() => "?").join(",");
+          const sql = `SELECT rowid, child_thread_id, provider_thread_id, status
+            FROM orchestration_v2_projection_subagents WHERE child_thread_id IN (${ph})
+            UNION
+            SELECT rowid, child_thread_id, provider_thread_id, status
+            FROM orchestration_v2_projection_subagents WHERE provider_thread_id IN (${ph})`;
+          try {
+            out.push(...d.prepare(sql).all(...chunk, ...chunk));
+          } catch {}
+        }
+        return out;
+      },
+      allActiveRuns: () => stmtRuns.all(),
+      allProjectRoots: () => {
         try {
-          return JSON.parse(r.out || "[]");
+          return d.prepare("SELECT workspace_root FROM projection_projects WHERE deleted_at IS NULL").all();
+        } catch {
+          return [];
+        }
+      },
+      version: () => stmtVer.get()?.data_version ?? null,
+    };
+    return dbHandle;
+  } catch {}
+  if ((await sh("sqlite3", ["--version"])) !== null) {
+    const queryCli = async (sql) => {
+      const r = await shErr("sqlite3", ["-readonly", "-json", dbPath, sql]);
+      if (!r.ok) throw new Error(`sqlite3 查询失败：${r.err}`);
+      try {
+        return JSON.parse(r.out || "[]");
+      } catch {
+        return [];
+      }
+    };
+    dbHandle = {
+      kind: "cli",
+      fileSig: null,
+      cachedSnap: null,
+      allThreads: () =>
+        queryCli(
+          `SELECT thread_id, title, archived_at, deleted_at, payload_json
+           FROM orchestration_v2_projection_threads
+           WHERE instr(payload_json, '"worktreePath"') > 0
+             AND payload_json NOT LIKE '%"worktreePath":null%'`
+        ),
+      lookupSubs: async (ids) => {
+        if (!ids.length) return [];
+        try {
+          const lit = ids.map((id) => `'${String(id).replaceAll("'", "''")}'`).join(",");
+          return await queryCli(
+            `SELECT rowid, child_thread_id, provider_thread_id, status
+             FROM orchestration_v2_projection_subagents WHERE child_thread_id IN (${lit})
+             UNION
+             SELECT rowid, child_thread_id, provider_thread_id, status
+             FROM orchestration_v2_projection_subagents WHERE provider_thread_id IN (${lit})`
+          );
+        } catch {
+          return [];
+        }
+      },
+      allActiveRuns: () =>
+        queryCli(
+          `SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs
+           WHERE status IN ('queued','preparing','starting','running','waiting')`
+        ),
+      allProjectRoots: async () => {
+        try {
+          return await queryCli("SELECT workspace_root FROM projection_projects WHERE deleted_at IS NULL");
         } catch {
           return [];
         }
       },
     };
+    return dbHandle;
   }
   return null;
 }
 
-// 线程终结判定：settledOverride='settled' / archived / deleted 任一。
-// archived_at、deleted_at 是列；payload_json 里同义字段 archivedAt/deletedAt 兜底。
-function threadSettled(t) {
-  let p = {};
-  try {
-    p = JSON.parse(t.payload_json);
-  } catch {}
-  return (
-    p.settledOverride === "settled" ||
-    t.archived_at != null ||
-    p.archivedAt != null ||
-    t.deleted_at != null ||
-    p.deletedAt != null
-  );
-}
-
-// 委派子线程的终态白名单：threads 行的 settledOverride 对
-// thread:delegated-task:* / thread:provider:* 子线程永不写入（T3 数据缺口），
-// delegate_task 的真实完结落在 orchestration_v2_projection_subagents.status。
-// 未知状态一律不当终态——宁可把还活着的子线程错判为阻塞，不可反向放行。
 const SUBAGENT_TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted", "rolled_back"]);
 
-// worktreePath → 绑定线程列表；另建 realpath 别名键，容忍符号链接路径差异。
-function loadState(db) {
-  const rows = db.all(
-    `SELECT thread_id, title, payload_json, archived_at, deleted_at
-     FROM orchestration_v2_projection_threads
-     WHERE json_extract(payload_json,'$.worktreePath') IS NOT NULL`
-  );
-  // 子线程 id → subagents 关联行计数。child_thread_id / provider_thread_id
-  // 两列都可能指向绑定工作树的子线程；关联行全部终态才视该线程终结。
-  // 表缺席（最小库/旧库/查询失败）= 无信息，不放宽任何判定。
-  const subByThread = new Map();
-  try {
-    for (const r of db.all(
-      `SELECT child_thread_id, provider_thread_id, status
-       FROM orchestration_v2_projection_subagents`
-    )) {
-      for (const id of [r.child_thread_id, r.provider_thread_id]) {
-        if (typeof id !== "string" || !id) continue;
-        const a = subByThread.get(id) ?? { total: 0, terminal: 0 };
-        a.total += 1;
-        if (SUBAGENT_TERMINAL.has(String(r.status))) a.terminal += 1;
-        subByThread.set(id, a);
-      }
-    }
-  } catch {}
+function buildStateIndex(rows, runRows, lookupSubs) {
   const byWt = new Map();
   const add = (key, t) => {
     const arr = byWt.get(key) ?? [];
@@ -490,37 +1010,121 @@ function loadState(db) {
     } catch {}
     const wp = typeof p.worktreePath === "string" ? norm(p.worktreePath) : null;
     if (!wp) continue;
-    const sub = subByThread.get(t.thread_id);
+    const baseSettled =
+      p.settledOverride === "settled" ||
+      t.archived_at != null ||
+      p.archivedAt != null ||
+      t.deleted_at != null ||
+      p.deletedAt != null;
     const rec = {
       id: t.thread_id,
       title: String(t.title ?? "").replace(/\s+/g, " ").slice(0, 60),
-      delegated: t.thread_id.startsWith("thread:delegated-task:") || sub != null,
-      settled: threadSettled(t) || (sub != null && sub.terminal === sub.total),
+      delegated: t.thread_id.startsWith("thread:delegated-task:"),
+      settled: baseSettled,
+      subChecked: baseSettled, // 已由 threads 字段终结的线程无需再查 subagents
     };
     add(wp, rec);
-    const rp = tryReal(wp);
+    const rp = fastTryReal(wp);
     if (rp && rp !== wp) add(rp, rec);
   }
-  const activeRuns = new Set(
-    db
-      .all(
-        `SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs
-         WHERE status IN ('queued','preparing','starting','running','waiting')`
-      )
-      .map((r) => r.thread_id)
-  );
-  return { byWt, activeRuns };
+  const sortedKeys = [...byWt.keys()].sort();
+  const activeRuns = new Set(runRows.map((r) => r.thread_id));
+  const subCache = new Map(); // thread_id → { total, terminal } | null
+  return { byWt, sortedKeys, activeRuns, lookupSubs, subCache };
+}
+
+// 仅对命中候选工作树且尚未在 threads 表终结的线程按索引查 subagents 表（~2ms vs 全表扫描 470ms）。
+async function resolveSubagentsForThreads(state, threads) {
+  const pending = threads.filter((t) => !t.subChecked);
+  if (!pending.length) return;
+  const needQuery = [];
+  for (const t of pending) {
+    if (!state.subCache.has(t.id)) needQuery.push(t.id);
+  }
+  if (needQuery.length) {
+    const uniqueIds = [...new Set(needQuery)];
+    const subRows = await state.lookupSubs(uniqueIds);
+    const byId = new Map();
+    for (const r of subRows) {
+      for (const id of [r.child_thread_id, r.provider_thread_id]) {
+        if (typeof id !== "string" || !id) continue;
+        const a = byId.get(id) ?? { total: 0, terminal: 0 };
+        a.total += 1;
+        if (SUBAGENT_TERMINAL.has(String(r.status))) a.terminal += 1;
+        byId.set(id, a);
+      }
+    }
+    for (const id of uniqueIds) state.subCache.set(id, byId.get(id) ?? null);
+  }
+  for (const t of pending) {
+    const sub = state.subCache.get(t.id);
+    if (sub != null) {
+      t.delegated = true;
+      if (sub.terminal === sub.total) t.settled = true;
+    }
+    t.subChecked = true;
+  }
+}
+
+async function snapshotDb() {
+  const h = await openDbHandle();
+  if (!h) return { state: null, note: null };
+  try {
+    if (h.kind === "node") {
+      const ver = h.version();
+      if (h.cachedSnap && ver !== null && ver === h.dataVersion) return h.cachedSnap;
+      parentDirEntsCache.clear();
+      const state = buildStateIndex(h.allThreads(), h.allActiveRuns(), h.lookupSubs);
+      h.dataVersion = ver;
+      h.cachedSnap = { state, note: null };
+      return h.cachedSnap;
+    }
+    const sig = statDbSig();
+    if (h.cachedSnap && sig && sig === h.fileSig) return h.cachedSnap;
+    parentDirEntsCache.clear();
+    const [rows, runRows] = await Promise.all([h.allThreads(), h.allActiveRuns()]);
+    const state = buildStateIndex(rows, runRows, h.lookupSubs);
+    h.fileSig = sig;
+    h.cachedSnap = { state, note: null };
+    return h.cachedSnap;
+  } catch (e) {
+    return { state: null, note: `数据库查询失败，按缺席处理：${e.message}` };
+  }
+}
+
+// 二分查找所有以 prefix + sep 开头的后代键：O(log N + K) 替代全表 O(N) 扫描。
+function lowerBound(arr, target) {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function boundThreads(state, dir, wtReal, includeDescendants = true) {
+  const { byWt, sortedKeys } = state;
+  const m = new Map();
+  const keys = [...new Set([norm(dir), wtReal].filter(Boolean))];
+  for (const key of keys) {
+    for (const t of byWt.get(key) ?? []) m.set(t.id, t);
+  }
+  if (includeDescendants) {
+    for (const base of keys) {
+      const prefix = base + sep;
+      for (let i = lowerBound(sortedKeys, prefix); i < sortedKeys.length; i++) {
+        const k = sortedKeys[i];
+        if (!k.startsWith(prefix)) break;
+        for (const t of byWt.get(k)) m.set(t.id, t);
+      }
+    }
+  }
+  return [...m.values()];
 }
 
 // ---------- 候选目录收集 ----------
-// <root>/<工作树> 或 <root>/<分组>/<工作树> 两种布局。分组只下一层。
-function isGitDir(d) {
-  try {
-    return statSync(d).isDirectory() && sh("git", ["-C", d, "rev-parse", "--git-dir"]) !== null;
-  } catch {
-    return false;
-  }
-}
 function subdirs(d) {
   try {
     return readdirSync(d, { withFileTypes: true })
@@ -531,134 +1135,181 @@ function subdirs(d) {
     return [];
   }
 }
-function candidates(root) {
+
+async function candidates(root) {
   const out = [];
   for (const d of subdirs(root)) {
-    if (isGitDir(d)) {
+    const gitInfo = await inspectGitDir(d);
+    if (gitInfo !== null) {
       out.push(d);
       continue;
     }
-    // 有 .git 条目但 rev-parse 失败：gitfile 失效的工作树残留，自身报 not-a-worktree
     const subs = existsSync(join(d, ".git")) ? [] : subdirs(d);
     if (subs.length === 0) out.push(d);
-    else out.push(...subs); // 分组目录：其下才是工作树
+    else out.push(...subs);
   }
   return out;
 }
 
-// 外部临时工作树：线程为基线截图、对照、复现在扫描根之外 `git worktree add` 的链接工作树，
-// 用完忘了删就永远没人收（曾有基线树带着 46 GiB 的 core/target 留在 ~/work/artifacts）。
-// 从扫描根里各工作树、以及 T3 项目主检出所属的仓库出发，列它们注册的全部链接工作树，
-// 取扫描根之外、非主检出的那些。只有 detached HEAD 的才进入回收判定（基线/对照树的典型形态，
-// 没有分支可丢）；带分支的外部树可能是用户手开的长期工作树，只报告。
-function projectRoots() {
-  if (!existsSync(dbPath)) return [];
+async function projectRoots() {
+  const h = await openDbHandle();
+  if (!h) return [];
   try {
-    const db = openDb();
-    return db ? db.all("SELECT workspace_root FROM projection_projects WHERE deleted_at IS NULL").map((r) => r.workspace_root).filter(Boolean) : [];
+    const rows = await h.allProjectRoots();
+    return rows.map((r) => r.workspace_root).filter(Boolean);
   } catch {
     return [];
   }
 }
-function externalCandidates(rootDirs, root) {
+
+// 纯 FS 读取各仓库 <gitCommon>/worktrees/*/gitdir 与 HEAD，免 20+ 次 git worktree list 启动。
+async function externalCandidates(rootDirs, root) {
   const commons = new Set();
-  for (const d of [...rootDirs, ...projectRoots()]) {
-    const out = sh("git", ["-C", d, "rev-parse", "--git-common-dir"]);
-    if (out) commons.add(tryReal(resolve(d, out)) ?? resolve(d, out));
+  const allDirs = [...rootDirs, ...(await projectRoots())];
+  for (const d of allDirs) {
+    if (!existsSync(join(d, ".git"))) continue;
+    const info = await inspectGitDir(d, { allowUpward: false });
+    if (info?.gitCommon) commons.add(info.gitCommon);
   }
   const rootReal = tryReal(root) ?? norm(root);
   const out = new Map();
   for (const c of commons) {
-    const list = sh("git", ["--git-dir", c, "worktree", "list", "--porcelain"]);
-    if (!list) continue;
-    const blocks = list.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
-    for (const [i, b] of blocks.entries()) {
-      if (i === 0) continue; // 主检出
-      const path = b.match(/^worktree (.+)$/m)?.[1];
-      if (!path || /^(bare|prunable)/m.test(b) || !existsSync(path)) continue;
-      const real = tryReal(path) ?? norm(path);
+    const wtMetaRoot = join(c, "worktrees");
+    if (!existsSync(wtMetaRoot)) continue;
+    let ents;
+    try {
+      ents = readdirSync(wtMetaRoot, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of ents) {
+      if (!e.isDirectory()) continue;
+      const metaDir = join(wtMetaRoot, e.name);
+      let gitfilePath;
+      try {
+        gitfilePath = readFileSync(join(metaDir, "gitdir"), "utf8").trim();
+      } catch {
+        continue;
+      }
+      if (!gitfilePath) continue;
+      const resolvedGitfile = resolve(metaDir, gitfilePath);
+      const wtPath = dirname(resolvedGitfile);
+      if (!existsSync(wtPath)) continue;
+      const real = tryReal(wtPath) ?? norm(wtPath);
       if (inside(real, rootReal)) continue;
-      out.set(real, { dir: path, detached: /^detached$/m.test(b) });
+      let detached = false;
+      try {
+        const headRaw = readFileSync(join(metaDir, "HEAD"), "utf8").trim();
+        detached = !headRaw.startsWith("ref: ");
+      } catch {}
+      out.set(real, { dir: wtPath, detached });
     }
   }
   return [...out.values()];
 }
 
-// ---------- 进程占用（POSIX） ----------
-// 返回 Map<cwd路径, pid[]>（空 Map = 枚举成功、无占用），null = 检查不可用。
-// Windows 恒 null（不查，靠删除失败兜底）；非 Windows 上 null 会算阻断原因。
-function computeOccupants() {
-  if (isWindows) return null;
+// ---------- 进程占用（POSIX，预解析 realpath 索引） ----------
+// macOS 自检版 libproc：直接通过系统 libSystem.B.dylib 查全部进程 cwd，比 lsof 快 ~15x；
+// 自检确认自身 PID 的 cwd 匹配当前工作目录，任何不符/缺失立即退回 lsof。
+const DARWIN_LIBPROC_PY = [
+  "import ctypes, os, sys",
+  "lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')",
+  "n = lib.proc_listallpids(None, 0)",
+  "if n <= 0: sys.exit(1)",
+  "buf = (ctypes.c_int * (n + 128))()",
+  "cnt = lib.proc_listallpids(buf, ctypes.sizeof(buf))",
+  "info = ctypes.create_string_buffer(2352)",
+  "mypid = os.getpid()",
+  "mycwd = os.path.realpath(os.getcwd())",
+  "verified = False",
+  "out = []",
+  "for i in range(cnt):",
+  "    pid = buf[i]",
+  "    if pid <= 0: continue",
+  "    if lib.proc_pidinfo(pid, 9, 0, info, 2352) == 2352:",
+  "        p = info.raw[152:1176].split(b'\\x00', 1)[0].decode('utf-8', 'surrogateescape')",
+  "        if p:",
+  "            if pid == mypid and os.path.realpath(p) == mycwd: verified = True",
+  "            out.append(f'{pid}\\t{p}')",
+  "if not verified: sys.exit(2)",
+  "sys.stdout.write('\\n'.join(out))",
+].join("\n");
+
+function buildOccupantIndex(rawMap) {
+  const entries = [];
+  for (const [p, pids] of rawMap) {
+    const raw = norm(p);
+    const real = fastTryReal(raw) ?? raw;
+    entries.push({ raw, real, pids });
+  }
+  return entries;
+}
+
+async function computeOccupants() {
+  if (platform() === "win32") return null;
   const map = new Map();
   const push = (p, pid) => {
     const a = map.get(p) ?? [];
     a.push(pid);
     map.set(p, a);
   };
-  const out = sh("lsof", ["-d", "cwd", "-Fn"], { timeout: 60000 });
+
+  // Linux 优先直读 /proc（~3ms，零子进程）；失败再回退 lsof
+  if (platform() === "linux") {
+    try {
+      const ents = readdirSync("/proc");
+      let sawSelf = false;
+      const myPid = String(process.pid);
+      for (const e of ents) {
+        if (!/^\d+$/.test(e)) continue;
+        try {
+          const cwd = readlinkSync(`/proc/${e}/cwd`);
+          push(cwd, e);
+          if (e === myPid) sawSelf = true;
+        } catch {}
+      }
+      if (sawSelf) return buildOccupantIndex(map);
+      map.clear();
+    } catch {}
+  }
+
+  // macOS 优先自检版 libproc（~20ms）；失败或被测试 mock 时无缝回退 lsof
+  if (platform() === "darwin") {
+    const py = await shErr("python3", ["-S", "-c", DARWIN_LIBPROC_PY], { timeout: 5000, label: "libproc cwd" });
+    if (py.ok && py.out) {
+      for (const line of py.out.split("\n")) {
+        const tab = line.indexOf("\t");
+        if (tab > 0) push(line.slice(tab + 1), line.slice(0, tab));
+      }
+      if (map.size > 0) return buildOccupantIndex(map);
+    }
+  }
+
+  const out = await sh("lsof", ["-n", "-P", "-w", "-d", "cwd", "-Fn"], { timeout: 60000 });
   if (out !== null) {
     let pid = null;
     for (const line of out.split("\n")) {
       if (line.startsWith("p")) pid = line.slice(1);
       else if (line.startsWith("n") && pid) push(line.slice(1), pid);
     }
-    return map;
+    return buildOccupantIndex(map);
   }
-  if (platform() !== "linux") return null; // 无 lsof 又非 Linux：检查缺席
-  // /proc 兜底：整目录枚举失败才算不可用；单个进程 cwd 读不到只跳过它
-  try {
-    for (const e of readdirSync("/proc")) {
-      if (!/^\d+$/.test(e)) continue;
-      try {
-        push(readlinkSync(`/proc/${e}/cwd`), e);
-      } catch {}
-    }
-    return map;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
-// ---------- 外部状态快照 ----------
-// DB 与进程占用都是易变状态：扫描阶段各取一份；--apply 删除前重拍复查。
-function snapshotDb() {
-  const db = openDb();
-  if (!db) return { state: null, note: null };
-  try {
-    return { state: loadState(db), note: null };
-  } catch (e) {
-    return { state: null, note: `数据库查询失败，按缺席处理：${e.message}` };
-  }
-}
-
-// DB 里同一工作树可能有多种路径拼写（如 /tmp 与 /private/tmp）：原路径与
-// realpath 两个键下的绑定列表合并，按 thread_id 去重。
-function boundThreads(byWt, dir, wtReal, includeDescendants = true) {
-  const m = new Map();
-  for (const key of new Set([norm(dir), wtReal].filter(Boolean))) {
-    for (const t of byWt.get(key) ?? []) m.set(t.id, t);
-  }
-  // 整树删除也会删除 ignored 子目录中的工作树，后代绑定一律保护；只查 DB。
-  if (includeDescendants)
-    for (const [key, threads] of byWt)
-      if (inside(key, norm(dir)) || inside(key, wtReal))
-        for (const t of threads) m.set(t.id, t);
-  return [...m.values()];
-}
-
-// 依赖快照的判定：c. 线程全终结、d. 无活跃 run、h. 无进程占用。
-// 返回 { reasons, inUse }；unbound/降级项顺带写进 notes（可删报告用）。
-// inUse = 有未终结绑定线程或未终结线程带进行中 run——即「在用工作树」。
-function snapshotReasons(dir, wtReal, snap, occ, notes) {
+// ---------- 依赖快照的判定 ----------
+async function snapshotReasons(dir, wtReal, snap, occ, notes, { skipOccIfBoundSettled = false } = {}) {
   const reasons = [];
   let inUse = false;
   let bound = [];
   let directBound = [];
+  let boundAllSettled = false;
   if (!snap.state) {
     reasons.push(snap.note ?? "数据库缺席，不做删除");
   } else {
-    bound = boundThreads(snap.state.byWt, dir, wtReal);
-    directBound = boundThreads(snap.state.byWt, dir, wtReal, false);
+    bound = boundThreads(snap.state, dir, wtReal);
+    directBound = boundThreads(snap.state, dir, wtReal, false);
+    await resolveSubagentsForThreads(snap.state, bound);
     if (bound.length === 0) notes.push("unbound");
     const unsettled = bound.filter((t) => !t.settled);
     if (unsettled.length) {
@@ -672,8 +1323,6 @@ function snapshotReasons(dir, wtReal, snap, occ, notes) {
       if (dels.length) parts.push(fmt(dels, "委派线程"));
       reasons.push(parts.join("、"));
     }
-    // 活跃 run 只统计未终结线程：已终结线程上的 running 行是 runs 投影
-    // 滞留（子线程完工后状态偶发停更），属陈旧数据——降级为备注不阻断
     const running = bound.filter((t) => !t.settled && snap.state.activeRuns.has(t.id));
     if (running.length) {
       inUse = true;
@@ -681,34 +1330,31 @@ function snapshotReasons(dir, wtReal, snap, occ, notes) {
     }
     const stale = bound.filter((t) => t.settled && snap.state.activeRuns.has(t.id));
     if (stale.length) notes.push(`${stale.length} 个已终结线程残留 running 状态的 run 投影`);
+    boundAllSettled = directBound.length > 0 && directBound.every((t) => t.settled) && bound.every((t) => t.settled);
   }
+
+  if (skipOccIfBoundSettled && boundAllSettled) {
+    return { reasons, inUse, boundAllSettled };
+  }
+
   if (occ === null) {
-    // Windows 不查占用；POSIX 查不到时保守 skip（看不到占用就无从归因）
-    if (!isWindows) reasons.push("进程占用检查不可用（lsof 缺席且非 Linux /proc）");
+    if (platform() !== "win32") reasons.push("进程占用检查不可用（lsof 缺席且非 Linux /proc）");
   } else {
+    const dirNorm = norm(dir);
     const pids = [];
-    for (const [p, ids] of occ) {
-      const pr = tryReal(p) ?? norm(p);
-      if (inside(pr, wtReal) || inside(norm(p), norm(dir))) pids.push(...ids);
+    for (const e of occ) {
+      if (inside(e.real, wtReal) || inside(e.raw, dirNorm)) pids.push(...e.pids);
     }
     if (pids.length) {
       const msg = `进程占用：pid ${[...new Set(pids)].join(", ")}`;
-      // 绑定线程全部终结时，占用者只可能是已终结线程的残留进程（孤儿
-      // 代理、模拟器、守护进程）——降级为备注放行：已验证干净+已推送的
-      // 目录删掉只让残留进程 cwd 失效，没有数据损失；未绑定目录里的
-      // 占用无法归因（可能是闲逛进去的活线程/用户进程），维持阻断
-      if (directBound.length && directBound.every((t) => t.settled) && bound.every((t) => t.settled)) notes.push(`${msg}（绑定线程已全部终结，判为残留进程）`);
+      if (boundAllSettled) notes.push(`${msg}（绑定线程已全部终结，判为残留进程）`);
       else reasons.push(msg);
     }
   }
-  return { reasons, inUse };
+  return { reasons, inUse, boundAllSettled };
 }
 
-// 远端跟踪引用只是本地缓存：远端分支被删/强推后本地 ref 仍在，「已推送」
-// 会误判。每个公共 git 目录跑一次 fetch --prune 刷新后再判（worktree 共享
-// refs，按 gitCommon 去重）；取不到远端视为无法验证，该仓库整组 skip。
-// 预算覆盖 fetch 与提交图/patch 验证，跨树和 apply 复查共享；不约束文件扫描/物理删除。
-// 一棵树最多 5 秒，整次默认 10 秒。时间/错误只代表“未能证明”，绝不作为可删除证据。
+// ---------- 交付验证预算与并发共享 fetch ----------
 class VerificationStopped extends Error {}
 let verifyDeadline = null;
 const treeVerifyDeadlines = new Map();
@@ -724,210 +1370,308 @@ function verifier(dir) {
     return left;
   };
   return {
-    out(argv, opts = {}, optional = false) {
+    check,
+    async out(argv, opts = {}, optional = false) {
       const timeout = Math.min(check(), opts.timeout ?? 5000);
-      const r = shErr("git", argv, { ...opts, timeout });
+      const r = await shErr("git", argv, { ...opts, timeout });
       if (r.timedOut) throw new VerificationStopped("交付验证命令超时，停止后续比较并保留工作树");
-      check(); // 命令成功但已超预算，也不能将其作为放行证据
+      check();
       if (!r.ok && !optional) throw new VerificationStopped("交付验证命令失败，停止后续比较并保留工作树");
       return r.ok ? r.out : null;
     },
   };
 }
-const fetchCache = new Map(); // gitCommon → boolean
-// norm(dir) → 该树分支允许 branch -D：HEAD 改动已验证在远端（祖先已推送
-// 或 patch/整支等价/无净改动）。-d 只认「合入当前 HEAD」，不查远端祖先——
-// 推上远端其他分支的支端同样会被拒，-D 丢弃的只是本地引用不丢内容。
+
+const fetchState = new Map(); // gitCommon → { promise, fetchedAt, ok, originTips }
+const originExistsCache = new Map(); // gitCommon → boolean
 const forceDelOk = new Set();
-function refreshRemote(gitCommon, verify, fresh = false) {
-  if (fresh) fetchCache.delete(gitCommon); // 删除前复查不复用扫描期的旧快照
-  if (!fetchCache.has(gitCommon)) {
-    // 失败/超时也缓存，其他工作树不重试同仓库的失败请求。
-    fetchCache.set(gitCommon, false);
-    // 禁交互凭据提示：缺 HTTPS/SSH 凭据时 git 会经 /dev/tty 弹提示卡到超时；
-    // 让它们直接失败走「远端不可达」分支。
-    const env = { GIT_TERMINAL_PROMPT: "0" };
-    // SSH 命令已配（GIT_SSH_COMMAND/GIT_SSH 环境变量或 core.sshCommand 配置，
-    // env 优先级最高会整个顶掉用户配置）就尊重它；三者皆无才注入 BatchMode。
-    const hasSshCmd =
-      process.env.GIT_SSH_COMMAND ||
-      process.env.GIT_SSH ||
-      verify.out(["--git-dir", gitCommon, "config", "--get", "core.sshCommand"], {}, true);
-    if (!hasSshCmd) env.GIT_SSH_COMMAND = "ssh -o BatchMode=yes";
-    fetchCache.set(
-      gitCommon,
-      verify.out(["--git-dir", gitCommon, "fetch", "origin", "--prune"], { env }) !== null
-    );
+
+async function hasOriginRemote(gitCommon, verify) {
+  if (originExistsCache.has(gitCommon)) {
+    verify.check();
+    return originExistsCache.get(gitCommon);
   }
-  return fetchCache.get(gitCommon);
+  const cfg = parseLocalGitConfig(gitCommon);
+  if (cfg && !cfg.hasInclude && cfg.hasOrigin) {
+    verify.check();
+    originExistsCache.set(gitCommon, true);
+    return true;
+  }
+  const url = await verify.out(["--git-dir", gitCommon, "remote", "get-url", "origin"], {}, true);
+  const ok = url !== null;
+  originExistsCache.set(gitCommon, ok);
+  return ok;
 }
 
-// diff 文本 → patch-id 集合：git patch-id 从 stdin 读，git log -p 多提交
-// 输入按 "commit <sha>" 行分节、逐提交各产一个 id；单个 git diff 输出一 id。
-function patchIdsOf(diffText, verify) {
-  const r = verify.out(["patch-id", "--stable"], { input: diffText, maxBuffer: 256 * 1024 * 1024 });
+async function hasCustomSshCommand(gitCommon, verify) {
+  if (process.env.GIT_SSH_COMMAND || process.env.GIT_SSH) return true;
+  const localCfg = parseLocalGitConfig(gitCommon);
+  const globalCfg = readGlobalGitConfigInfo();
+  if (localCfg && globalCfg && !localCfg.hasInclude && !globalCfg.hasInclude && !localCfg.hasSshCmd && !globalCfg.hasSshCmd) {
+    return false;
+  }
+  return Boolean(await verify.out(["--git-dir", gitCommon, "config", "--get", "core.sshCommand"], {}, true));
+}
+
+async function refreshRemote(gitCommon, verify, fresh = false) {
+  const existing = fetchState.get(gitCommon);
+  // 同一轮扫描/批量复查不重复联网：仅当距离上次成功 fetch 已超 2000ms 时才刷新
+  const stale = fresh && existing && (!existing.ok ? false : performance.now() - existing.fetchedAt > 2000);
+  if (existing && !stale) {
+    const res = await existing.promise;
+    verify.check();
+    return res;
+  }
+  const entry = { fetchedAt: 0, ok: false, originTips: null, promise: null };
+  entry.promise = (async () => {
+    const env = { GIT_TERMINAL_PROMPT: "0" };
+    if (!(await hasCustomSshCommand(gitCommon, verify))) env.GIT_SSH_COMMAND = "ssh -o BatchMode=yes";
+    const ok = (await verify.out(["--git-dir", gitCommon, "fetch", "origin", "--prune", "--no-tags", "--no-recurse-submodules"], { env })) !== null;
+    entry.ok = ok;
+    entry.fetchedAt = performance.now();
+    entry.originTips = ok ? readOriginTipShas(gitCommon) : null;
+    return ok;
+  })().catch((err) => {
+    entry.ok = false;
+    entry.fetchedAt = performance.now();
+    throw err;
+  });
+  // 预启动（fire-and-forget）场景下挂空 catch 防 UnhandledPromiseRejection，await entry.promise 仍会抛出原错
+  entry.promise.catch(() => {});
+  fetchState.set(gitCommon, entry);
+  return await entry.promise;
+}
+
+async function patchIdsOf(diffText, verify) {
+  const r = await verify.out(["patch-id", "--stable"], { input: diffText, maxBuffer: 256 * 1024 * 1024 });
   return new Set(r.split("\n").map((l) => l.split(/\s/)[0]).filter(Boolean));
 }
 
-// g. HEAD 改动是否已在远端，按顺序取首个成立的方式，返回报告文案：
-//   - HEAD 是某 origin ref 的祖先（常规推送、merge 合并后远端分支仍在）；
-//   - 明确上游/默认分支（最多两个）git cherry 无 '+'：逐提交 patch 等价；
-//   - 整支 diff(base..HEAD) 的 patch-id 命中 base..ref 上某提交（多提交 squash：
-//     N 个本地提交被压成远端 1 个，逐提交 cherry 对不上，整支 diff 能对上）；
-//   - diff(base..HEAD) 为空：相对上游无净改动，内容层面无可丢。
-// patch 等价只证明改动内容已进远端，提交对象仍随删除丢弃——squash 合并的
-// 本地分支正是这个形态；内容对不上的孤立提交仍按未推送阻断。
-function headShipped(dir, verify) {
-  // 一次 Git 遍历完成所有 origin 引用的祖先检查，避免逐 ref 启动进程。
-  const contains = verify.out(["-C", dir, "for-each-ref", "--contains=HEAD", "--count=1", "--format=%(refname)", "refs/remotes/origin"]);
+async function headShipped(dir, gitDir, gitCommon, verify) {
+  verify.check();
+  // 快速路径：HEAD 精确命中 refs/remotes/origin/* 某远端 tip（覆盖绝大多数已推送分支，免启动 git）
+  const entry = fetchState.get(gitCommon);
+  if (entry?.originTips?.size) {
+    const headSha = await resolveHeadSha(dir, gitDir, gitCommon);
+    if (headSha && entry.originTips.has(headSha)) {
+      verify.check();
+      return "HEAD 已推送";
+    }
+  }
+
+  const contains = await verify.out(["--no-optional-locks", "-C", dir, "for-each-ref", "--contains=HEAD", "--count=1", "--format=%(refname)", "refs/remotes/origin"]);
   if (contains) return "HEAD 已推送";
 
-  // 深度 patch 比较只对明确上游和默认分支做；不把每个 topic 都当作候选。
-  const upstream = verify.out(["-C", dir, "rev-parse", "--symbolic-full-name", "@{upstream}"], {}, true);
-  const defaultRef = verify.out(["-C", dir, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"], {}, true);
-  const refs = verify.out(["-C", dir, "for-each-ref", "--format=%(refname)", "refs/remotes/origin"]).split("\n").filter(Boolean);
+  const [upstream, defaultRef, refsRaw] = await Promise.all([
+    verify.out(["--no-optional-locks", "-C", dir, "rev-parse", "--symbolic-full-name", "@{upstream}"], {}, true),
+    verify.out(["--no-optional-locks", "-C", dir, "symbolic-ref", "-q", "refs/remotes/origin/HEAD"], {}, true),
+    verify.out(["--no-optional-locks", "-C", dir, "for-each-ref", "--format=%(refname)", "refs/remotes/origin"]),
+  ]);
+  const refs = refsRaw.split("\n").filter(Boolean);
   if (!refs.length) return "";
-  const primary = defaultRef || ["refs/remotes/origin/main", "refs/remotes/origin/master"].find(r => refs.includes(r));
-  const candidates = [...new Set([upstream, primary].filter(r => r?.startsWith("refs/remotes/origin/") && refs.includes(r)))];
-  const diffCache = new Map(); // 同一 merge-base 不重复生成本地整支 patch
-  for (const ref of candidates) {
-    const c = verify.out(["-C", dir, "cherry", ref, "HEAD"]);
-    if (!c.split("\n").some(l => l.startsWith("+")))
+  const primary = defaultRef || ["refs/remotes/origin/main", "refs/remotes/origin/master"].find((r) => refs.includes(r));
+  const candidatesList = [...new Set([upstream, primary].filter((r) => r?.startsWith("refs/remotes/origin/") && refs.includes(r)))];
+  const diffCache = new Map();
+  for (const ref of candidatesList) {
+    const c = await verify.out(["--no-optional-locks", "-C", dir, "cherry", ref, "HEAD"]);
+    if (!c.split("\n").some((l) => l.startsWith("+")))
       return `HEAD 各提交 patch 等价于 ${ref} 上的提交（rebase/squash 合并）`;
-    const base = verify.out(["-C", dir, "merge-base", "HEAD", ref], {}, true);
+    const base = await verify.out(["--no-optional-locks", "-C", dir, "merge-base", "HEAD", ref], {}, true);
     if (!base) continue;
     if (!diffCache.has(base)) {
-      const diff = verify.out(["-C", dir, "diff", "--no-ext-diff", "--no-textconv", base, "HEAD"], { maxBuffer: 256 * 1024 * 1024 });
+      const diff = await verify.out(["--no-optional-locks", "-C", dir, "diff", "--no-ext-diff", "--no-textconv", base, "HEAD"], { maxBuffer: 256 * 1024 * 1024 });
       if (!diff.trim()) return `相对 ${ref} 无净改动`;
-      diffCache.set(base, patchIdsOf(diff, verify).values().next().value);
+      diffCache.set(base, (await patchIdsOf(diff, verify)).values().next().value);
     }
     const bp = diffCache.get(base);
     if (!bp) continue;
-    const up = verify.out(["-C", dir, "log", "--no-ext-diff", "--no-textconv", "--no-merges", "-n", "400", "-p", `${base}..${ref}`], { maxBuffer: 256 * 1024 * 1024 });
-    if (patchIdsOf(up, verify).has(bp)) return `HEAD 整支改动等价于 ${ref} 上的提交（squash 合并）`;
+    const up = await verify.out(["--no-optional-locks", "-C", dir, "log", "--no-ext-diff", "--no-textconv", "--no-merges", "-n", "400", "-p", `${base}..${ref}`], { maxBuffer: 256 * 1024 * 1024 });
+    if ((await patchIdsOf(up, verify)).has(bp)) return `HEAD 整支改动等价于 ${ref} 上的提交（squash 合并）`;
   }
   return null;
 }
 
-// f/g. git 侧判定：未提交变更、忽略文件里的珍贵内容、HEAD 已推送、
-// assume-unchanged/skip-worktree 标记。扫描与删除前复查共用：间隔期间
-// 后台进程可能新写 .env 或本地提交。notes 只在扫描阶段收集 ignored 列名；
-// refetch=true 时保守模式强制重跑 fetch；快清理复用本轮远端快照。
-function gitStateReasons(dir, notes, gitCommon, refetch = false) {
+// 纯 JS 遍历非良性 ignored 目录：检出嵌套仓库（普通 .git / bare / 不可读）与珍贵文件，
+// 遇到内层良性目录段（如 apps/web/node_modules）立即剪枝，不浪费 I/O。
+function walkNonBenignIgnoredDir(rootDir, startRel, { nested, precious, propExempt, tops }) {
+  let count = 0;
+  const stack = [startRel];
+  while (stack.length) {
+    const rel = stack.pop();
+    const abs = join(rootDir, rel);
+    let ents;
+    try {
+      ents = readdirSync(abs, { withFileTypes: true });
+    } catch {
+      nested.add(rel);
+      continue;
+    }
+    ents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    let hasDotGit = false;
+    let hasHead = false;
+    let hasBareCompanion = false;
+    for (const e of ents) {
+      if (e.name === ".git") {
+        hasDotGit = true;
+        break;
+      }
+      if (e.name === "HEAD" && e.isFile()) hasHead = true;
+      else if ((e.name === "objects" || e.name === "refs") && e.isDirectory()) hasBareCompanion = true;
+      else if (e.name === "config" && e.isFile()) hasBareCompanion = true;
+    }
+    if (hasDotGit || (hasHead && hasBareCompanion)) {
+      nested.add(rel);
+      continue;
+    }
+    for (const e of ents) {
+      const childRel = `${rel}${e.name}`;
+      if (e.isDirectory()) {
+        if (hasBenignSegment(childRel)) {
+          count++;
+          tops.add(`${childRel.split("/")[0]}/`);
+          continue;
+        }
+        stack.push(`${childRel}/`);
+      } else {
+        count++;
+        tops.add(childRel.includes("/") ? `${childRel.split("/")[0]}/` : childRel);
+        if (isPrecious(childRel)) {
+          if (propertiesBenign(join(rootDir, childRel))) propExempt.push(childRel);
+          else precious.push(childRel);
+        }
+      }
+    }
+  }
+  return count;
+}
+
+// ---------- f/g. git 侧判定（拆分为纯本地阶段与远端验证阶段，避免慢 fetch 占满本地扫描槽位） ----------
+const NF = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
+
+async function gitLocalStateReasons(dir, notes, gitDir, gitCommon) {
   const reasons = [];
-  // FSMonitor 钩子/守护进程陈旧或误报时，被修改的 index 条目仍标
-  // fsmonitor-valid，status 漏报本地编辑（ls-files -v 也只是普通 H），
-  // 而 worktree remove 信同一份索引；untrackedCache 同理可藏未跟踪文件。
-  // 一切读工作树状态的 git 调用强制关两者，退化回真实 stat 扫描。
-  const NF = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"];
-  // -uall 强制逐文件展开并覆盖 status.showUntrackedFiles=no 配置——
-  // 配置为 no 时普通 untracked 文件完全不报，会把脏树误判干净
-  const st = sh("git", [...NF, "-C", dir, "status", "--porcelain", disposable ? "-unormal" : "-uall"]);
-  if (st === null) reasons.push("git status 执行失败");
-  else {
-    const dirty = st.split("\n").filter(Boolean);
-    if (dirty.length) reasons.push(`${dirty.length} 个未提交文件`);
+  // 单次 status 同时拿到脏源码与折叠后的 ignored 条目（保守模式加 --ignored=matching）；
+  // -unormal 覆盖 status.showUntrackedFiles=no 且避免无谓展开数万未跟踪文件。
+  const statusArgs = [
+    ...NF,
+    "-C",
+    dir,
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "-unormal",
+    "--no-renames",
+    ...(disposable ? [] : ["--ignored=matching"]),
+  ];
+  const st = await sh("git", statusArgs, { maxBuffer: 256 * 1024 * 1024, timeout: 60000 });
+  const ignoredEntries = [];
+  let dirtyCount = 0;
+  if (st === null) {
+    reasons.push("git status 执行失败");
+  } else if (st) {
+    const tokens = st.split("\0");
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok) continue;
+      const xy = tok.slice(0, 2);
+      if (xy === "!!") {
+        ignoredEntries.push(tok.slice(3));
+      } else {
+        dirtyCount++;
+        if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") i++;
+      }
+    }
+    if (dirtyCount) reasons.push(`${dirtyCount} 个未提交文件`);
   }
 
-  if (reasons.length && !diagnose) return reasons;
+  if (reasons.length && !diagnose) return { reasons, needsRemote: false };
 
-  // ignored 逐文件展开（ls-files 不受折叠/status 配置影响）：先过良性
-  // 目录段滤掉编译产物防误报，剩余逐文件匹配珍贵模式。输出可能 10MB+
-  //（数万 ignored 文件），缓冲给足、超时放宽
-  // 临时树明确允许丢弃 ignored 数据：在 Git 遍历前跳过，而不是展开后过滤。
-  const ls = disposable ? "" : sh("git", [...NF, "-C", dir, "ls-files", "-o", "-i", "--exclude-standard", "-z"], { maxBuffer: 256 * 1024 * 1024, timeout: 60000 });
-  if (disposable) notes.push("临时树：ignored 数据可丢弃，未扫描");
-  if (ls === null) reasons.push("git ls-files 执行失败");
-  else {
-    const ignored = ls.split("\0").filter(Boolean);
-    // 尾斜杠 = ls-files 拒绝下探的目录（嵌套 git 仓库/不可读目录）：内部
-    // 凭据与未推送提交对它不可见，一律阻断——但落在良性目录段内的是
-    // 依赖检出（SwiftPM .build/checkouts、Pods 等可重建产物），不算
-    // 用户仓库，与下方 bare 检测同一豁免。
-    // bare 嵌套仓库没有 .git 边界会被展开成文件：同一前缀下 HEAD +
-    // objects/|refs/|config 共存即按仓库判定（空 bare 有 HEAD+config，
-    // 有提交的有 HEAD+objects/refs）；前缀命中良性目录段才放行（包内
-    // git 夹具不算用户仓库）。
-    const nested = new Set(ignored.filter((p) => p.endsWith("/") && !hasBenignSegment(p)));
-    const bareMarks = new Map(); // 目录前缀 → 出现过的仓库特征
-    const markBare = (prefix, k) => {
-      if (!prefix) return;
-      const s = bareMarks.get(prefix) ?? new Set();
-      s.add(k);
-      bareMarks.set(prefix, s);
-    };
-    for (const p of ignored) {
-      if (p.endsWith("/")) continue;
-      const oi = p.indexOf("/objects/");
-      if (oi > 0) markBare(p.slice(0, oi), "objs");
-      const ri = p.indexOf("/refs/");
-      if (ri > 0) markBare(p.slice(0, ri), "refs");
-      if (p.endsWith("/HEAD")) markBare(p.slice(0, -5), "head");
-      if (p.endsWith("/config")) markBare(p.slice(0, -7), "config");
-    }
-    for (const [d, s] of bareMarks)
-      if (!hasBenignSegment(d) && s.has("head") && (s.has("objs") || s.has("refs") || s.has("config")))
-        nested.add(`${d}/`);
-    if (nested.size) reasons.push(`含嵌套仓库/不可枚举目录：${[...nested].join("、")}`);
-    // 珍贵命中再过一道内容级豁免：*.properties 整文件键都在工具链白名单
-    // （sdk.dir 等）说明是 IDE 生成的 SDK 指针不是凭据；其他模式与其他键
-    // 维持阻断。豁免件写进 notes 保持可审计
+  if (disposable) {
+    notes.push("临时树：ignored 数据可丢弃，未扫描");
+  } else if (st !== null && ignoredEntries.length) {
+    const nested = new Set();
     const precious = [];
     const propExempt = [];
-    for (const p of ignored.filter((p) => !hasBenignSegment(p)).filter(isPrecious))
-      (propertiesBenign(join(dir, p)) ? propExempt : precious).push(p);
-    if (propExempt.length)
+    const tops = new Set();
+    let ignoredCount = 0;
+    for (const p of ignoredEntries) {
+      if (p.endsWith("/")) {
+        if (hasBenignSegment(p)) {
+          ignoredCount++;
+          tops.add(`${p.split("/")[0]}/`);
+          continue;
+        }
+        ignoredCount += walkNonBenignIgnoredDir(dir, p, { nested, precious, propExempt, tops });
+      } else {
+        ignoredCount++;
+        tops.add(p.includes("/") ? `${p.split("/")[0]}/` : p);
+        if (!hasBenignSegment(p) && isPrecious(p)) {
+          if (propertiesBenign(join(dir, p))) propExempt.push(p);
+          else precious.push(p);
+        }
+      }
+    }
+    if (nested.size) reasons.push(`含嵌套仓库/不可枚举目录：${[...nested].sort().join("、")}`);
+    if (propExempt.length) {
+      propExempt.sort();
       notes.push(`${propExempt.length} 个 properties 仅含 SDK 路径键已豁免（${propExempt.join("、")}）`);
-    if (precious.length) reasons.push(`含珍贵忽略文件：${precious.join("、")}`);
-    else if (ignored.length) {
-      // 展示收敛到顶层条目（多段路径取首段加 /），超 8 个截断
-      const tops = [...new Set(ignored.map((p) => (p.includes("/") ? `${p.split("/")[0]}/` : p)))];
-      notes.push(`忽略文件 ${ignored.length} 个（${tops.slice(0, 8).join("、")}${tops.length > 8 ? "、…" : ""}）`);
+    }
+    if (precious.length) {
+      precious.sort();
+      reasons.push(`含珍贵忽略文件：${precious.join("、")}`);
+    } else if (ignoredCount > 0) {
+      const topList = [...tops].sort();
+      notes.push(`忽略文件 ${ignoredCount} 个（${topList.slice(0, 8).join("、")}${topList.length > 8 ? "、…" : ""}）`);
     }
   }
 
-  // assume-unchanged/skip-worktree 标记的本地修改对 status 隐身：
-  // ls-files -v 标签小写（assume-unchanged）或 S（skip-worktree）一律阻断
-  // git 子模块（索引里 mode 160000 的 gitlink）：内部 ignored/未推送状态对所有外层检查不可见，
-  // 且 worktree remove 对含子模块的工作树本就要求双重 --force——一律阻断。
-  // 与标记检查合并成一次 ls-files -s -v（每行「<标签> <mode> <oid> <stage>\t<path>」），
-  // 比 git submodule status 快一个数量级，且连没有 .gitmodules 映射的 gitlink 也能识别。
-  const lv = sh("git", [...NF, "-C", dir, "ls-files", "-s", "-v", "-z"]);
-  if (lv === null) reasons.push("git ls-files -s -v 执行失败");
-  else {
-    const entries = lv.split("\0").filter(Boolean).map((l) => {
-      const tab = l.indexOf("\t");
-      return { tag: l[0], mode: l.slice(2, l.indexOf(" ", 2)), path: l.slice(tab + 1) };
-    });
-    const flagged = entries.filter((e) => /^[a-zS]$/.test(e.tag)).map((e) => e.path);
-    if (flagged.length)
-      reasons.push(`含 assume-unchanged/skip-worktree 标记文件 ${flagged.length} 个（${flagged.slice(0, 8).join("、")}${flagged.length > 8 ? "、…" : ""}）`);
-    const subs = new Set(entries.filter((e) => e.mode === "160000").map((e) => e.path));
-    if (subs.size) reasons.push(`含 git 子模块（其内部本地状态不可评估）：${subs.size} 个`);
+  // assume-unchanged / skip-worktree / gitlink 子模块：优先纯 JS 二进制解析 index，失败回退 ls-files -s -v
+  const idx = parseGitIndexFast(gitDir, gitCommon);
+  if (idx !== null) {
+    if (idx.flagged.length)
+      reasons.push(`含 assume-unchanged/skip-worktree 标记文件 ${idx.flagged.length} 个（${idx.flagged.slice(0, 8).join("、")}${idx.flagged.length > 8 ? "、…" : ""}）`);
+    if (idx.subs.length) reasons.push(`含 git 子模块（其内部本地状态不可评估）：${idx.subs.length} 个`);
+  } else {
+    const lv = await sh("git", [...NF, "-C", dir, "ls-files", "-s", "-v", "-z"]);
+    if (lv === null) reasons.push("git ls-files -s -v 执行失败");
+    else {
+      const entries = lv.split("\0").filter(Boolean).map((l) => {
+        const tab = l.indexOf("\t");
+        return { tag: l[0], mode: l.slice(2, l.indexOf(" ", 2)), path: l.slice(tab + 1) };
+      });
+      const flagged = entries.filter((e) => /^[a-zS]$/.test(e.tag)).map((e) => e.path);
+      if (flagged.length)
+        reasons.push(`含 assume-unchanged/skip-worktree 标记文件 ${flagged.length} 个（${flagged.slice(0, 8).join("、")}${flagged.length > 8 ? "、…" : ""}）`);
+      const subs = new Set(entries.filter((e) => e.mode === "160000").map((e) => e.path));
+      if (subs.size) reasons.push(`含 git 子模块（其内部本地状态不可评估）：${subs.size} 个`);
+    }
   }
 
-  // 已因源码/索引/ignored 内容阻断时，不再联网做注定不能放行的深度比较。
-  if (reasons.length && !diagnose) return reasons;
+  if (reasons.length && !diagnose) return { reasons, needsRemote: false };
 
-  // 调用者已核实交付的精确 HEAD：免联网；复查仍核对 HEAD 防止期间新增提交。
-  // 这不是自动推断的“已合并”，参数本身是调用者对该提交已交付的声明。
   if (deliveredHead) {
-    const head = sh("git", ["-C", dir, "rev-parse", "HEAD"]);
+    const head = await resolveHeadSha(dir, gitDir, gitCommon);
     if (head?.toLowerCase() !== deliveredHead.toLowerCase()) reasons.push("HEAD 与已交付提交不一致");
     else {
       notes.push(`已交付 HEAD ${head}`);
       forceDelOk.add(norm(dir));
     }
-    return reasons;
+    return { reasons, needsRemote: false };
   }
+
+  return { reasons, needsRemote: true };
+}
+
+async function gitRemoteVerifyReasons(dir, notes, gitDir, gitCommon, refetch = false) {
+  const reasons = [];
   try {
     const verify = verifier(dir);
-    if (verify.out(["--git-dir", gitCommon, "remote", "get-url", "origin"], {}, true) === null)
+    if (!(await hasOriginRemote(gitCommon, verify)))
       reasons.push("无 origin 远端配置");
-    else if (!refreshRemote(gitCommon, verify, refetch && !disposable))
+    else if (!(await refreshRemote(gitCommon, verify, refetch && !disposable)))
       reasons.push("远端刷新未完成，无法验证推送状态（本轮不重试失败的 fetch）");
     else {
-      const shipped = headShipped(dir, verify);
+      const shipped = await headShipped(dir, gitDir, gitCommon, verify);
       if (shipped === "") reasons.push("无 refs/remotes/origin/* 远端引用");
       else if (!shipped) reasons.push("HEAD 未确认交付（可能本地提交未推送；未遍历其他 topic 分支做 patch 比较）");
       else {
@@ -942,12 +1686,13 @@ function gitStateReasons(dir, notes, gitCommon, refetch = false) {
   return reasons;
 }
 
+async function gitStateReasons(dir, notes, gitDir, gitCommon, refetch = false) {
+  const { reasons, needsRemote } = await gitLocalStateReasons(dir, notes, gitDir, gitCommon);
+  if (needsRemote) reasons.push(...(await gitRemoteVerifyReasons(dir, notes, gitDir, gitCommon, refetch)));
+  return reasons;
+}
+
 // ---------- 构建产物清理（--purge-build） ----------
-// 只认可重建的通用产物目录，且必须是 git ignored 目录（ls-files --directory
-// 折叠出的整目录条目）：cargo target（带 .rustc_info.json 或 CACHEDIR.TAG）、
-// SwiftPM .build、Xcode 派生数据（目录名 DerivedData，或含 ModuleCache.noindex
-// / Build/Intermediates.noindex 的自定义 -derivedDataPath）、node_modules、
-// .gradle。项目私有的产物目录不在此列——不往通用脚本里塞某个仓库的布局。
 function isPurgeTarget(abs, name) {
   const has = (...p) => existsSync(join(abs, ...p));
   switch (name.toLowerCase()) {
@@ -962,8 +1707,9 @@ function isPurgeTarget(abs, name) {
       return has("ModuleCache.noindex") || has("Build", "Intermediates.noindex");
   }
 }
-function purgeTargets(dir) {
-  const out = sh("git", ["-c", "core.fsmonitor=false", "-C", dir, "ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"], { timeout: 60000, maxBuffer: 64 * 1024 * 1024 });
+
+async function purgeTargets(dir) {
+  const out = await sh("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", dir, "ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"], { timeout: 60000, maxBuffer: 64 * 1024 * 1024 });
   if (out === null) return null;
   const found = [];
   const walk = (rel, depth) => {
@@ -971,7 +1717,6 @@ function purgeTargets(dir) {
     const abs = join(dir, rel);
     const name = rel.replace(/\/$/, "").split("/").pop();
     if (isPurgeTarget(abs, name)) return found.push(rel.replace(/\/$/, ""));
-    // 折叠条目（如 .tmp/）内部再下探两层找派生数据，不越过符号链接
     if (depth >= 2) return;
     let ents = [];
     try {
@@ -982,7 +1727,7 @@ function purgeTargets(dir) {
   for (const p of out.split("\0")) if (p.endsWith("/")) walk(p, 0);
   return found;
 }
-// 每个路径段都必须是真目录；尤其阻断 Windows junction 和祖先链接。
+
 function purgePathReason(dir, rel) {
   const abs = resolve(dir, rel);
   const r = relative(dir, abs);
@@ -1002,36 +1747,78 @@ function purgePathReason(dir, rel) {
   }
   return null;
 }
-function purgeTargetReason(dir, rel) {
+
+async function purgeTargetReason(dir, rel) {
   const pathReason = purgePathReason(dir, rel);
   if (pathReason) return pathReason;
   const abs = join(dir, rel);
   if (!isPurgeTarget(abs, rel.split("/").pop())) return "不再符合构建产物规则";
-  const NF = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-C", dir];
-  // literal pathspec 防目标名中的通配符改变查询范围；包括强制添加/索引隐藏文件。
   const spec = `:(literal)${rel}`;
-  const gitReason = (() => {
-    const tracked = sh("git", [...NF, "ls-files", "--cached", "-z", "--", spec]);
-    if (tracked === null || tracked) return "目标含跟踪文件或跟踪检查失败";
-    const untracked = sh("git", [...NF, "ls-files", "-o", "--exclude-standard", "-z", "--", spec]);
-    if (untracked === null || untracked) return "目标含非 ignored 文件或检查失败";
-    if (!shErr("git", [...NF, "check-ignore", "-q", "--", `${rel}/`]).ok) return "目标不再是 ignored 目录";
-    return null;
-  })();
-  // Git 检查期间路径或标记也可能被替换，再检查一次。路径原因优先报告：目录被换成
-  // 符号链接/junction 时 git 也会把它当成非 ignored 文件，那只是症状。
+  const [tracked, untracked, ignoredRes] = await Promise.all([
+    sh("git", [...NF, "-C", dir, "ls-files", "--cached", "-z", "--", spec]),
+    sh("git", [...NF, "-C", dir, "ls-files", "-o", "--exclude-standard", "-z", "--", spec]),
+    shErr("git", [...NF, "-C", dir, "check-ignore", "-q", "--", `${rel}/`]),
+  ]);
+  let gitReason = null;
+  if (tracked === null || tracked) gitReason = "目标含跟踪文件或跟踪检查失败";
+  else if (untracked === null || untracked) gitReason = "目标含非 ignored 文件或检查失败";
+  else if (!ignoredRes.ok) gitReason = "目标不再是 ignored 目录";
   return purgePathReason(dir, rel) || gitReason || (!isPurgeTarget(abs, rel.split("/").pop()) ? "不再符合构建产物规则" : null);
 }
-function duBytes(abs) {
-  const o = sh("du", ["-sk", abs], { timeout: 120000 });
+
+async function duBytes(abs) {
+  const o = await sh("du", ["-sk", abs], { timeout: 120000 });
   const kb = o && /^\d+(?:\s|$)/.test(o) ? Number(o.split(/\s/)[0]) : NaN;
   return Number.isFinite(kb) ? kb * 1024 : null;
 }
 const fmtBytes = (b) => (b === null ? "未知" : b >= 2 ** 30 ? `${(b / 2 ** 30).toFixed(1)}G` : `${Math.round(b / 2 ** 20)}M`);
 
+// ---------- 删除动作：原子移入回收站 + 后台清扫，或同步分片并行删除 ----------
+let trashSeq = 0;
+let trashDirReady = false;
+const trashedItems = [];
+
+async function removeWorktreeDir(dir, { isPlaceholder = false } = {}) {
+  const useAtomicTrash = !purgeBuild && !syncDelete && !isPlaceholder;
+  if (useAtomicTrash) {
+    try {
+      if (!trashDirReady) {
+        mkdirSync(trashRoot, { recursive: true });
+        trashDirReady = true;
+      }
+      const target = join(trashRoot, `${process.pid}-${Date.now()}-${++trashSeq}`);
+      renameSync(dir, target);
+      trashedItems.push(target);
+      return true;
+    } catch (e) {
+      // 跨盘符/挂载点（EXDEV）或回收站不可写：回退同步并行删除；
+      // 占用/权限失败（EPERM/EBUSY/EACCES）直接原子失败，不留半删残留。
+      if (e?.code !== "EXDEV" && e?.code !== "ENOENT") {
+        return !existsSync(dir);
+      }
+    }
+  }
+  try {
+    await parallelRm(dir);
+  } catch {}
+  return !existsSync(dir);
+}
+
+function spawnTrashReaper() {
+  if (!trashedItems.length) return;
+  try {
+    const child = spawn(process.execPath, [SELF_PATH, "--reap-trash", trashRoot], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref();
+  } catch {}
+}
+
 // ---------- 主流程 ----------
-const rows = []; // { verdict, rel, branch, detail }
-const removedTreeDirs = new Set(); // 分组收尾只能处理本轮真正删过子树的父目录
+const rows = [];
+const removedTreeDirs = new Set();
 const counts = { delete: 0, deleted: 0, skip: 0, "not-a-worktree": 0, failed: 0, purge: 0, purged: 0 };
 let purgeTotal = 0;
 let purgeUnknown = false;
@@ -1052,8 +1839,6 @@ if (!existsSync(scanRoot)) {
   process.exit(0);
 }
 
-// 快清理只接受 T3 管理根内的真实目录；自定义根不能扩大授权范围。
-// 同时约束词法路径和 realpath，避免别名或 junction 指向根外。
 function managedPath(dir) {
   const rootReal = tryReal(managedRoot) ?? norm(managedRoot);
   const real = tryReal(dir);
@@ -1068,222 +1853,316 @@ if (targetPaths.some((p) => !inside(norm(p), norm(scanRoot)) || norm(p) === norm
   console.error("--path 必须是扫描根内的具体工作树，不能是扫描根本身");
   process.exit(2);
 }
+
+// 先输出扫描根再发起任何子进程（保证流式进度与测试顺序）
 console.log(`扫描根：${scanRoot}${apply ? "（--apply）" : "（dry-run）"}${disposable ? "（临时树快清理）" : ""}`);
 progress("读取线程绑定与进程占用快照");
-const dbSnap = snapshotDb();
-const occSnap = computeOccupants();
 const cwdReal = tryReal(process.cwd()) ?? norm(process.cwd());
-let inUseDirs = 0; // 扫描期判定为「在用」（未终结线程绑定/进行中 run）的目录数
-
-// 报告行统一 / 分隔：Windows 下 relative() 产出 \，而同行 detail 里的
-// git 路径（ls-files 等）恒为 /——两种方言混在一行不利于下游按 / 匹配
 const relOf = (p) => (relative(scanRoot, p) || p).replaceAll(sep, "/");
 
-progress("收集候选工作树");
-const rootDirs = targetPaths.length ? [...new Set(targetPaths)] : candidates(scanRoot);
-// 显式 --root 是定向扫描：不顺着仓库去找根外的工作树。
-const externals = external && !rootOverride && !targetPaths.length && !disposable ? externalCandidates(rootDirs, scanRoot) : [];
+// 进程占用（异步子进程）先启动，与同步 SQLite 查询及候选目录收集重叠执行
+const [occSnap, dbSnap, rootDirs] = await Promise.all([
+  computeOccupants(),
+  snapshotDb(),
+  (async () => {
+    progress("收集候选工作树");
+    return targetPaths.length ? [...new Set(targetPaths)] : await candidates(scanRoot);
+  })(),
+]);
+const externals = external && !rootOverride && !targetPaths.length && !disposable ? await externalCandidates(rootDirs, scanRoot) : [];
 const extOf = new Map(externals.map((e) => [e.dir, e]));
-for (const dir of [...rootDirs, ...externals.map((e) => e.dir)]) {
+const allTargets = [...rootDirs, ...externals.map((e) => e.dir)];
+
+// 阶段 1A：并发执行全部本地检查（纯 FS + git status + 索引解析），绝不让慢联网阻塞本地池
+const scanResults = await runPool(allTargets, WORKER_CONCURRENCY, async (dir) => {
   const ext = extOf.get(dir);
   const rel = ext ? `外部 ${dir.replaceAll(sep, "/")}` : relOf(dir);
   progress(`扫描 ${rel}`);
   const reasons = [];
   const notes = [];
   const wtReal = tryReal(dir) ?? norm(dir);
+
   if (disposable && !managedPath(dir)) {
-    report("skip", rel, "临时树路径越出 T3 管理根", null);
-    continue;
+    return { kind: "report", verdict: "skip", rel, detail: "临时树路径越出 T3 管理根", branch: null, inUse: false };
   }
-  // 定向目标必须本身有 .git，不能让 Git 向上找到父树而误删其子目录。
   if (targetPaths.length && !existsSync(join(dir, ".git")) && !placeholderOnly(dir)) {
-    report("not-a-worktree", rel, "目标不是工作树根或占位目录", null);
-    continue;
+    return { kind: "report", verdict: "not-a-worktree", rel, detail: "目标不是工作树根或占位目录", branch: null, inUse: false };
   }
 
-  // b. git 链接工作树判定。非 git/gitfile 失效的残留里，整树只含占位/系统
-  //    垃圾文件的是「占位目录」（T3 合并 PR 后删工作树留的 cwd 占位，文件
-  //    自述 safe to delete）——过同样的 self/绑定/占用检查后删除；含其他
-  //    内容的维持 not-a-worktree 只报告。
-  const gitDirOut = targetPaths.length && !existsSync(join(dir, ".git"))
-    ? null // 占位目标没有自己的 Git 元数据，不能继承父工作树的分支身份
-    : sh("git", ["-C", dir, "rev-parse", "--git-dir"]);
-  if (gitDirOut === null) {
+  const gitInfo = targetPaths.length && !existsSync(join(dir, ".git"))
+    ? null
+    : await inspectGitDir(dir, { allowUpward: Boolean(ext) });
+
+  if (gitInfo === null) {
     if (!placeholderOnly(dir)) {
-      report("not-a-worktree", rel, "非 git 目录或 gitfile 失效的残留", null);
-      continue;
+      return { kind: "report", verdict: "not-a-worktree", rel, detail: "非 git 目录或 gitfile 失效的残留", branch: null, inUse: false };
     }
     if (inside(cwdReal, wtReal)) reasons.push("调用者 cwd 位于此目录内（self）");
-    const sn = snapshotReasons(dir, wtReal, dbSnap, occSnap, notes);
+    const sn = await snapshotReasons(dir, wtReal, dbSnap, occSnap, notes);
     reasons.push(...sn.reasons);
-    if (sn.inUse) inUseDirs++;
     if (reasons.length) {
-      report("skip", rel, [...reasons, ...notes].join("；"), null);
-      continue;
+      return { kind: "report", verdict: "skip", rel, detail: [...reasons, ...notes].join("；"), branch: null, inUse: sn.inUse };
     }
     notes.push("占位目录");
-    if (!apply) {
-      report("delete", rel, notes.join("；"), null);
-      continue;
-    }
-    // 删除前重拍绑定/占用复查（与工作树同一 TOCTOU 收窄逻辑）
-    const rePh = snapshotReasons(dir, wtReal, snapshotDb(), computeOccupants(), []).reasons;
-    if (disposable && (!managedPath(dir) || tryReal(dir) !== wtReal)) rePh.push("删除前占位目录路径改变或越界");
-    if (rePh.length) {
-      report("skip", rel, `删除前复查发现阻断：${rePh.join("；")}`, null);
-      continue;
-    }
-    try {
-      rmSync(dir, { recursive: true }); // 内容已逐条核验为占位文件
-    } catch {}
-    if (existsSync(dir)) report("failed", rel, "占位目录删除失败", null);
-    else {
-      removedTreeDirs.add(dir);
-      report("deleted", rel, notes.join("；"), null);
-    }
-    continue;
+    return { kind: "delete-placeholder", dir, wtReal, rel, notes, inUse: sn.inUse, boundAllSettled: sn.boundAllSettled };
   }
-  const branch = sh("git", ["-C", dir, "symbolic-ref", "-q", "--short", "HEAD"]);
-  const commonOut = sh("git", ["-C", dir, "rev-parse", "--git-common-dir"]) ?? gitDirOut;
-  const gitDir = tryReal(resolve(dir, gitDirOut)) ?? resolve(dir, gitDirOut);
-  const gitCommon = tryReal(resolve(dir, commonOut)) ?? resolve(dir, commonOut);
 
-  // 外部工作树只回收 detached 的临时树
+  const { gitDir, gitCommon, branch, isLinked } = gitInfo;
   if (ext && !ext.detached) {
-    report("skip", rel, "扫描根之外的分支工作树（可能是手开的长期工作树），只报告", branch);
-    continue;
+    return { kind: "report", verdict: "skip", rel, detail: "扫描根之外的分支工作树（可能是手开的长期工作树），只报告", branch, inUse: false };
   }
-
-  // a. 自己所在的工作树永不删
   if (inside(cwdReal, wtReal)) reasons.push("调用者 cwd 位于此工作树内（self）");
-
-  // b. 独立 clone（git-dir == git-common-dir）直接 skip
-  if (gitDir === gitCommon) {
+  if (!isLinked) {
     reasons.push("独立 clone，非链接工作树");
-    report("skip", rel, [...reasons, ...notes].join("；"), branch);
-    continue;
+    return { kind: "report", verdict: "skip", rel, detail: [...reasons, ...notes].join("；"), branch, inUse: false };
   }
 
-  // c/d/h. 依赖快照的判定（线程绑定、活跃 run、进程占用）
-  const sn = snapshotReasons(dir, wtReal, dbSnap, occSnap, notes);
+  const sn = await snapshotReasons(dir, wtReal, dbSnap, occSnap, notes);
   reasons.push(...sn.reasons);
-  if (sn.inUse) inUseDirs++;
-
-  // 已有不可回收的硬阻断时无需遍历 ignored 文件或联网；诊断模式才收集全部原因。
   if (reasons.length && !diagnose) {
-    report("skip", rel, [...reasons, ...notes].join("；"), branch);
-    continue;
+    return { kind: "report", verdict: "skip", rel, detail: [...reasons, ...notes].join("；"), branch, inUse: sn.inUse };
   }
-  // f/g. git 侧判定（未提交变更、珍贵忽略文件、HEAD 已推送）
-  reasons.push(...gitStateReasons(dir, notes, gitCommon));
 
-  if (reasons.length) {
-    report("skip", rel, [...reasons, ...notes].join("；"), branch);
-    // 只因 git 侧原因保留的树（非 self、无未终结线程/活跃 run/不可归因占用）
-    // 可单删构建产物：产物全在 ignored 区，不碰任何跟踪或未提交内容
-    if (purgeBuild && !inside(cwdReal, wtReal) && sn.reasons.length === 0) {
-      const targets = purgeTargets(dir);
-      if (targets?.length) {
-        const sized = targets.map((t) => [t, measureSize ? duBytes(join(dir, t)) : null]);
-        const sum = sized.some(([, b]) => b === null) ? null : sized.reduce((a, [, b]) => a + b, 0);
-        const sizeLabel = measureSize ? fmtBytes(sum) : "未统计（--measure-size 可统计）";
-        const list = sized.map(([t, b]) => measureSize ? `${t}(${fmtBytes(b)})` : t).join("、");
-        if (!apply) {
+  const local = await gitLocalStateReasons(dir, notes, gitDir, gitCommon);
+  reasons.push(...local.reasons);
+  if (!local.needsRemote) {
+    if (reasons.length) {
+      const canPurge = purgeBuild && !inside(cwdReal, wtReal) && sn.reasons.length === 0;
+      return { kind: "skip-git", dir, wtReal, rel, detail: [...reasons, ...notes].join("；"), branch, inUse: sn.inUse, canPurge };
+    }
+    notes.push("干净");
+    return { kind: "delete-worktree", dir, wtReal, rel, gitDir, gitCommon, branch, notes, inUse: sn.inUse, boundAllSettled: sn.boundAllSettled };
+  }
+
+  // 该仓库首棵干净树就绪即后台预启动 fetch（不占用本地扫描池，与其余树的 git status 重叠）
+  if (!fetchState.has(gitCommon)) {
+    const cfg = parseLocalGitConfig(gitCommon);
+    if (cfg && !cfg.hasInclude && cfg.hasOrigin) {
+      const preVerify = verifier(dir);
+      refreshRemote(gitCommon, preVerify, false).catch(() => {});
+    }
+  }
+  return { kind: "pending-remote", dir, wtReal, rel, gitDir, gitCommon, branch, reasons, notes, sn };
+});
+
+// 阶段 1B：按仓库并发发起 fetch，完成后再并发做提交图/patch 验证（跨仓库绝不互相阻塞）
+const pendingRemoteIndices = [];
+for (let i = 0; i < scanResults.length; i++) {
+  if (scanResults[i].kind === "pending-remote") pendingRemoteIndices.push(i);
+}
+if (pendingRemoteIndices.length) {
+  await Promise.all(
+    pendingRemoteIndices.map(async (idx) => {
+      const r = scanResults[idx];
+      r.reasons.push(...(await gitRemoteVerifyReasons(r.dir, r.notes, r.gitDir, r.gitCommon)));
+      if (r.reasons.length) {
+        const canPurge = purgeBuild && !inside(cwdReal, r.wtReal) && r.sn.reasons.length === 0;
+        scanResults[idx] = { kind: "skip-git", dir: r.dir, wtReal: r.wtReal, rel: r.rel, detail: [...r.reasons, ...r.notes].join("；"), branch: r.branch, inUse: r.sn.inUse, canPurge };
+      } else {
+        r.notes.push("干净");
+        scanResults[idx] = { kind: "delete-worktree", dir: r.dir, wtReal: r.wtReal, rel: r.rel, gitDir: r.gitDir, gitCommon: r.gitCommon, branch: r.branch, notes: r.notes, inUse: r.sn.inUse, boundAllSettled: r.sn.boundAllSettled };
+      }
+    })
+  );
+}
+
+let inUseDirs = 0;
+for (const r of scanResults) if (r.inUse) inUseDirs++;
+
+// 阶段 2：按扫描顺序执行 dry-run 报告 / --purge-build / --apply 复查与删除
+if (!apply) {
+  for (const r of scanResults) {
+    if (r.kind === "report") {
+      report(r.verdict, r.rel, r.detail, r.branch);
+    } else if (r.kind === "skip-git") {
+      report("skip", r.rel, r.detail, r.branch);
+      if (r.canPurge) {
+        const targets = await purgeTargets(r.dir);
+        if (targets?.length) {
+          const sized = await Promise.all(targets.map(async (t) => [t, measureSize ? await duBytes(join(r.dir, t)) : null]));
+          const sum = sized.some(([, b]) => b === null) ? null : sized.reduce((a, [, b]) => a + b, 0);
+          const sizeLabel = measureSize ? fmtBytes(sum) : "未统计（--measure-size 可统计）";
+          const list = sized.map(([t, b]) => (measureSize ? `${t}(${fmtBytes(b)})` : t)).join("、");
           addPurgeBytes(sized);
-          report("purge", rel, `可清构建产物 ${sizeLabel}：${list}`, branch);
-        } else {
-          // 整机占用扫描每棵树的删除阶段只做一次；逐目标仍刷新线程绑定。
-          const purgeOccupants = computeOccupants();
+          report("purge", r.rel, `可清构建产物 ${sizeLabel}：${list}`, r.branch);
+        }
+      }
+    } else {
+      report("delete", r.rel, r.notes.join("；"), r.branch ?? null);
+    }
+  }
+} else {
+  // 批量 --apply：先收集所有待删项，按需拍一次新鲜快照，再并发复查与删除
+  const deletables = scanResults.filter((r) => r.kind === "delete-placeholder" || r.kind === "delete-worktree");
+  let batchOccPromise = null;
+  const getBatchOcc = () => {
+    if (!batchOccPromise) batchOccPromise = computeOccupants();
+    return batchOccPromise;
+  };
+  // 只有存在未直接绑定已终结线程的目标（如 unbound）时才需要重扫进程占用
+  if (deletables.some((r) => !r.boundAllSettled)) getBatchOcc();
+
+  const applyOutcomes = new Map();
+  const prunedCommons = new Set();
+
+  await runPool(deletables, WORKER_CONCURRENCY, async (r) => {
+    const freshDb = await snapshotDb();
+    // 复查时先不查占用看直接绑定是否全终结；若非全终结再等待批级新鲜占用快照
+    const preSn = await snapshotReasons(r.dir, r.wtReal, freshDb, null, [], { skipOccIfBoundSettled: true });
+    let snReasons;
+    if (preSn.boundAllSettled) {
+      snReasons = preSn.reasons;
+    } else {
+      const freshOcc = await getBatchOcc();
+      snReasons = (await snapshotReasons(r.dir, r.wtReal, freshDb, freshOcc, [])).reasons;
+    }
+
+    if (r.kind === "delete-placeholder") {
+      const rePh = [...snReasons];
+      if (disposable && (!managedPath(r.dir) || tryReal(r.dir) !== r.wtReal)) rePh.push("删除前占位目录路径改变或越界");
+      if (rePh.length) {
+        applyOutcomes.set(r, { verdict: "skip", detail: `删除前复查发现阻断：${rePh.join("；")}` });
+        return;
+      }
+      const ok = await removeWorktreeDir(r.dir, { isPlaceholder: true });
+      if (!ok) {
+        applyOutcomes.set(r, { verdict: "failed", detail: "占位目录删除失败" });
+      } else {
+        removedTreeDirs.add(r.dir);
+        applyOutcomes.set(r, { verdict: "deleted", detail: r.notes.join("；") });
+      }
+      return;
+    }
+
+    // delete-worktree
+    const reReasons = [
+      ...(disposable && (!managedPath(r.dir) || (tryReal(r.dir) ?? norm(r.dir)) !== r.wtReal) ? ["删除前工作树路径改变或越界"] : []),
+      ...snReasons,
+      ...(await gitStateReasons(r.dir, [], r.gitDir, r.gitCommon, true)),
+    ];
+    if (reReasons.length) {
+      applyOutcomes.set(r, { verdict: "skip", detail: `删除前复查发现阻断：${reReasons.join("；")}` });
+      return;
+    }
+
+    progress(`删除工作树 ${r.rel}`);
+    const deleteStarted = performance.now();
+    const ok = await removeWorktreeDir(r.dir, { isPlaceholder: false });
+    if (!ok) {
+      applyOutcomes.set(r, { verdict: "failed", detail: "目录删除失败（占用或权限）" });
+      return;
+    }
+    progress(`删除工作树完成 ${r.rel}（${Math.round(performance.now() - deleteStarted)}ms）`);
+    prunedCommons.add(r.gitCommon);
+    removedTreeDirs.add(r.dir);
+    applyOutcomes.set(r, { verdict: "deleted", needsBranchCleanup: true });
+  });
+
+  // 按仓库合并 worktree prune（每仓库一次），再按仓库批量删除本地分支（免 N 次 git 启动与 packed-refs 锁竞争）
+  await runPool([...prunedCommons], WORKER_CONCURRENCY, async (c) => {
+    await shErr("git", ["--git-dir", c, "worktree", "prune"]);
+  });
+
+  const branchTargets = deletables.filter((r) => applyOutcomes.get(r)?.needsBranchCleanup && r.branch);
+  const branchesByCommon = new Map();
+  for (const r of branchTargets) {
+    const arr = branchesByCommon.get(r.gitCommon) ?? [];
+    arr.push(r);
+    branchesByCommon.set(r.gitCommon, arr);
+  }
+  await runPool([...branchesByCommon.entries()], WORKER_CONCURRENCY, async ([gitCommon, list]) => {
+    const parseDeleted = (out) => {
+      const done = new Set();
+      for (const line of String(out || "").split(/\r?\n/)) {
+        const m = /^Deleted branch (.+?) \(was /.exec(line.trim());
+        if (m) done.add(m[1]);
+      }
+      return done;
+    };
+    const bd = await shErr("git", ["--git-dir", gitCommon, "branch", "-d", "--", ...list.map((r) => r.branch)], { env: { LC_ALL: "C" } });
+    const deletedSoft = bd.ok ? new Set(list.map((r) => r.branch)) : parseDeleted(bd.out);
+    const remainingForce = [];
+    const remainingOther = [];
+    for (const r of list) {
+      if (deletedSoft.has(r.branch)) r.notes.push(`分支 ${r.branch} 已删`);
+      else if (forceDelOk.has(norm(r.dir))) remainingForce.push(r);
+      else remainingOther.push(r);
+    }
+    if (remainingForce.length) {
+      const bf = await shErr("git", ["--git-dir", gitCommon, "branch", "-D", "--", ...remainingForce.map((r) => r.branch)], { env: { LC_ALL: "C" } });
+      const deletedForce = bf.ok ? new Set(remainingForce.map((r) => r.branch)) : parseDeleted(bf.out);
+      for (const r of remainingForce) {
+        if (deletedForce.has(r.branch)) r.notes.push(`分支 ${r.branch} 已删（-D，改动已在远端）`);
+        else r.notes.push(`分支 ${r.branch} 保留（${bf.err || "branch -D 失败"}）`);
+      }
+    }
+    for (const r of remainingOther) {
+      r.notes.push(`分支 ${r.branch} 保留（${bd.err || "branch -d 失败"}）`);
+    }
+  });
+
+  // 按扫描顺序输出结论，并处理 --purge-build 的产物删除
+  for (const r of scanResults) {
+    if (r.kind === "report") {
+      report(r.verdict, r.rel, r.detail, r.branch);
+    } else if (r.kind === "skip-git") {
+      report("skip", r.rel, r.detail, r.branch);
+      if (r.canPurge) {
+        const targets = await purgeTargets(r.dir);
+        if (targets?.length) {
+          const sized = await Promise.all(targets.map(async (t) => [t, measureSize ? await duBytes(join(r.dir, t)) : null]));
+          const purgeOccupants = await computeOccupants();
           const failed = [];
           const removed = [];
           for (const entry of sized) {
             const [t] = entry;
-            const blocked = snapshotReasons(dir, wtReal, snapshotDb(), purgeOccupants, []).reasons;
-            const targetReason = purgeTargetReason(dir, t);
+            const blocked = (await snapshotReasons(r.dir, r.wtReal, await snapshotDb(), purgeOccupants, [])).reasons;
+            const targetReason = await purgeTargetReason(r.dir, t);
             if (blocked.length || targetReason) {
-              report("skip", rel, `删除产物前复查发现阻断：${t}（${[...blocked, targetReason].filter(Boolean).join("；")}）`, branch);
+              report("skip", r.rel, `删除产物前复查发现阻断：${t}（${[...blocked, targetReason].filter(Boolean).join("；")}）`, r.branch);
               continue;
             }
-            progress(`删除产物 ${rel}/${t}`);
+            progress(`删除产物 ${r.rel}/${t}`);
             const started = performance.now();
             try {
-              rmSync(join(dir, t), { recursive: true, maxRetries: 3, retryDelay: 300 });
+              await parallelRm(join(r.dir, t));
             } catch {}
-            progress(`删除产物结束 ${rel}/${t}（${Math.round(performance.now() - started)}ms）`);
-            if (existsSync(join(dir, t))) failed.push(t);
+            progress(`删除产物结束 ${r.rel}/${t}（${Math.round(performance.now() - started)}ms）`);
+            if (existsSync(join(r.dir, t))) failed.push(t);
             else removed.push(entry);
           }
           addPurgeBytes(removed);
-          if (failed.length) report("failed", rel, `产物删除失败：${failed.join("、")}`, branch);
-          if (removed.length) report("purged", rel, `已清构建产物${measureSize ? "" : "（未统计）"}：${removed.map(([t, b]) => measureSize ? `${t}(${fmtBytes(b)})` : t).join("、")}`, branch);
+          if (failed.length) report("failed", r.rel, `产物删除失败：${failed.join("、")}`, r.branch);
+          if (removed.length) report("purged", r.rel, `已清构建产物${measureSize ? "" : "（未统计）"}：${removed.map(([t, b]) => (measureSize ? `${t}(${fmtBytes(b)})` : t)).join("、")}`, r.branch);
         }
       }
+    } else {
+      const outcome = applyOutcomes.get(r);
+      report(outcome.verdict, r.rel, outcome.detail ?? r.notes.join("；"), r.branch ?? null);
     }
-    continue;
   }
 
-  // ---- 全部条件满足 ----
-  notes.push("干净"); // 推送状态文案由 gitStateReasons 按等价方式写进 notes
-  if (!apply) {
-    report("delete", rel, notes.join("；"), branch);
-    continue;
+  // 仅清理本轮删除子树后留下的一级分组，不枚举/删除其他空目录。
+  const groups = [...new Set([...removedTreeDirs].map(dirname).filter((g) => dirname(g) === scanRoot))];
+  if (groups.length) {
+    const gDb = await snapshotDb();
+    let gOcc = null;
+    for (const g of groups) {
+      const gr = tryReal(g) ?? norm(g);
+      if (!existsSync(g) || inside(cwdReal, gr)) continue;
+      if (gOcc === null && platform() !== "win32") gOcc = await getBatchOcc();
+      if ((await snapshotReasons(g, gr, gDb, gOcc, [])).reasons.length) continue;
+      try {
+        rmdirSync(g);
+        report("deleted", relOf(g), "删空的分组目录", null);
+      } catch {}
+    }
   }
 
-  // 删除前重拍复查（收窄 TOCTOU）：线程绑定/活跃 run/进程占用可能已变；
-  // git 状态同样重查——扫描与执行之间后台进程可能新写 ignored 凭据或本地提交
-  const reReasons = [
-    ...(disposable && (!managedPath(dir) || (tryReal(dir) ?? norm(dir)) !== wtReal) ? ["删除前工作树路径改变或越界"] : []),
-    ...snapshotReasons(dir, wtReal, snapshotDb(), computeOccupants(), []).reasons,
-    ...gitStateReasons(dir, [], gitCommon, true),
-  ];
-  if (reReasons.length) {
-    report("skip", rel, `删除前复查发现阻断：${reReasons.join("；")}`, branch);
-    continue;
-  }
-
-  // 删除用 rmSync + worktree prune 而非 worktree remove：前者没有 spawn
-  // 超时——数万 ignored 产物（SwiftPM .build 等）的递归 unlink 可能超过任何
-  // 进程级超时上限，被砍在半途只会留下「tracked 全 D」的半删残留。
-  // 脏树/未推送等兜底核验已在上面复查段完成；Windows 上文件占用会抛错
-  // 走 failed，与「靠删除失败兜底」的既定策略一致。
-  progress(`删除工作树 ${rel}`);
-  const deleteStarted = performance.now();
-  try {
-    rmSync(dir, { recursive: true, maxRetries: 3, retryDelay: 300 });
-  } catch {}
-  if (existsSync(dir)) {
-    report("failed", rel, "目录删除失败（占用或权限）", branch);
-    continue;
-  }
-  progress(`删除工作树完成 ${rel}（${Math.round(performance.now() - deleteStarted)}ms）`);
-  // 注销 worktree 注册项：dir 已消失，prune 直接清掉 admin 记录
-  shErr("git", ["--git-dir", gitCommon, "worktree", "prune"]);
-  if (branch) {
-    const bd = shErr("git", ["--git-dir", gitCommon, "branch", "-d", branch]);
-    if (bd.ok) notes.push(`分支 ${branch} 已删`);
-    else if (forceDelOk.has(norm(dir))) {
-      // 改动已验证在远端：-d 拒删只是没合入当前 HEAD，-D 强删让悬挂引用进 gc
-      const bf = shErr("git", ["--git-dir", gitCommon, "branch", "-D", branch]);
-      if (bf.ok) notes.push(`分支 ${branch} 已删（-D，改动已在远端）`);
-      else notes.push(`分支 ${branch} 保留（${bf.err || "branch -D 失败"}）`);
-    } else notes.push(`分支 ${branch} 保留（${bd.err || "branch -d 失败"}）`);
-  }
-  removedTreeDirs.add(dir);
-  report("deleted", rel, notes.join("；"), branch);
-}
-
-// 仅清理本轮删除子树后留下的一级分组，不枚举/删除其他空目录。
-if (apply) {
-  const groups = new Set([...removedTreeDirs].map(dirname).filter(g => dirname(g) === scanRoot));
-  for (const g of groups) {
-    const gr = tryReal(g) ?? norm(g);
-    if (!existsSync(g) || inside(cwdReal, gr)) continue;
-    if (snapshotReasons(g, gr, snapshotDb(), computeOccupants(), []).reasons.length) continue;
-    try {
-      rmdirSync(g);
-      report("deleted", relOf(g), "删空的分组目录", null);
-    } catch {}
-  }
+  // --purge-build --apply 同步清空历史回收站，确保磁盘空间立即释放；
+  // 常规 --apply 由分离后台进程异步清扫回收站。
+  if (purgeBuild) await drainTrashDir(trashRoot);
+  else spawnTrashReaper();
 }
 
 // ---------- 输出 ----------
@@ -1294,5 +2173,5 @@ console.log(
 if (purgeBuild) console.log(`构建产物：可清 ${counts.purge} / 已清 ${counts.purged}，${!measureSize ? "空间未统计" : purgeUnknown ? `已知 ${fmtBytes(purgeTotal)}，另有未知大小` : `共 ${fmtBytes(purgeTotal)}`}`);
 console.log(`在用工作树（绑定线程未终结或有进行中 run）：${inUseDirs} 个`);
 if (!apply && counts.delete + counts.purge > 0) console.log("（dry-run：加 --apply 执行删除）");
-// 有 requested 删除失败时退出码非 0——自动化按退出码判清理成败
+if (dbHandle?.db) try { dbHandle.db.close(); } catch {}
 process.exit(counts.failed > 0 ? 1 : 0);

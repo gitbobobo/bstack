@@ -17,6 +17,7 @@ const origin = join(root, 'origin.git');
 const scan = join(home, 'worktrees');
 const dirtyHead = join(scan, 'local-only');
 const clean = join(scan, 'clean');
+const tipTree = join(scan, 'tip-tree');
 const git = (...args) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 before(() => {
   mkdirSync(scan, { recursive: true });
@@ -32,7 +33,14 @@ before(() => {
   writeFileSync(join(dirtyHead, 'local.txt'), 'not delivered\n');
   git('-C', dirtyHead, 'add', '.');
   git('-C', dirtyHead, 'commit', '-m', 'local only');
+  // clean 落在 origin/main 的祖先提交（非精确 tip），走真实 for-each-ref --contains=HEAD 路径
   git('-C', repo, 'worktree', 'add', '-b', 'clean', clean);
+  writeFileSync(join(repo, 'advance.txt'), 'advance main\n');
+  git('-C', repo, 'add', 'advance.txt');
+  git('-C', repo, 'commit', '-m', 'advance origin/main');
+  git('-C', repo, 'push', 'origin', 'main');
+  // tipTree 精确落在 origin/main tip，验证纯 FS tip 快速路径免 for-each-ref
+  git('-C', repo, 'worktree', 'add', '-b', 'tip-tree', tipTree);
   // 这些引用均不能证明本地独有提交已交付，模拟历史日志里的大量 origin 分支。
   const shipped = git('-C', repo, 'rev-parse', 'main');
   for (let i = 0; i < 18; i++) git('--git-dir', origin, 'update-ref', `refs/heads/topic-${i}`, shipped);
@@ -43,7 +51,7 @@ before(() => {
   db.close();
 });
 after(() => {
-  for (const tree of [dirtyHead, clean]) if (existsSync(tree)) git('-C', repo, 'worktree', 'remove', '--force', tree);
+  for (const tree of [dirtyHead, clean, tipTree]) if (existsSync(tree)) git('-C', repo, 'worktree', 'remove', '--force', tree);
   // 保留小型主仓库、trace 和日志，失败时可复核；不递归删除临时目录。
 });
 let seq = 0;
@@ -58,11 +66,21 @@ let clock = 0;
 let virtual = false;
 const realNow = performance.now.bind(performance);
 Object.defineProperty(performance, 'now', {value: () => virtual ? clock : realNow(), configurable: true});
-const original = cp.execFileSync;
-cp.execFileSync = function(cmd, args, opts) {
+const original = cp.execFile;
+cp.execFile = function(cmd, args, opts, cb) {
+  if (typeof opts === 'function') { cb = opts; opts = {}; }
   fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify({cmd, args, timeout: opts?.timeout}) + '\\n');
-  ${injection}
-  return original.call(this, cmd, args, opts);
+  try {
+    const injected = (() => { ${injection} })();
+    if (injected !== undefined) {
+      queueMicrotask(() => cb(null, String(injected), ''));
+      return {};
+    }
+  } catch (err) {
+    queueMicrotask(() => cb(err, '', err.message || ''));
+    return {};
+  }
+  return original.call(this, cmd, args, opts, cb);
 };
 syncBuiltinESMExports();`);
   const start = performance.now();
@@ -95,8 +113,7 @@ test('交付验证范围：深度比较只查默认/跟踪分支，不遍历 top
 
 test('整次预算耗尽：命令成功但超过期限也不能放行，后续树不再联网', () => {
   const r = probe({ target: clean, args: ['--verify-budget-ms', '1000', '--path', dirtyHead], injection: `
-if (args.includes('remote') && args.includes('get-url')) { virtual = true; clock = realNow(); }
-if (args.includes('fetch')) { clock += 2000; return ''; }` });
+if (args.includes('fetch')) { virtual = true; clock = realNow() + 2000; return ''; }` });
   assert.equal(r.calls.filter(c => c.args.includes('fetch')).length, 1);
   assert.ok(!r.calls.some(c => c.args.includes('cherry')));
   assert.equal(r.stdout.split('\n').filter(l => /^skip\s/.test(l)).length, 2);
@@ -106,12 +123,17 @@ if (args.includes('fetch')) { clock += 2000; return ''; }` });
 
 test('同一棵树复查不重置预算：apply 时耗尽则保留目录', () => {
   const r = probe({ target: clean, args: ['--apply'], injection: `
-if (args.includes('remote') && args.includes('get-url') && !virtual) { virtual = true; clock = realNow(); }
-if (args.includes('fetch')) return '';
+if (args.includes('fetch')) { if (!virtual) { virtual = true; clock = realNow(); } return ''; }
 if (args.includes('--contains=HEAD')) clock += 3000;` });
   assert.match(r.stdout, /^skip\s.*删除前复查.*预算/m);
   assert.ok(!/^deleted\s/m.test(r.stdout));
   assert.ok(existsSync(clean));
+});
+
+test('纯 FS 远端 tip 快速命中：精确命中 origin ref 时免调用 for-each-ref', () => {
+  const r = probe({ target: tipTree });
+  assert.match(r.stdout, /^delete\s.*HEAD 已推送/m);
+  assert.equal(r.calls.filter(c => c.args.includes('for-each-ref')).length, 0);
 });
 
 test('fetch/祖先检查/patch 任一步超时都立即停止，不将未知当作已交付', () => {

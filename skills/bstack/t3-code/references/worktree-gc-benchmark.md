@@ -1,5 +1,51 @@
 # 工作树快清理基准
 
+## 第三轮：全链路并发、纯 FS 元数据与原子移入回收站
+
+2026-12-07，macOS (darwin) / Node v26.7.0。基线：`eb831d4` 中的 `scripts/t3-worktree-gc.mjs`（第二轮终版）。
+
+### 核心瓶颈与优化
+
+第二轮解决了多分支 `cherry` 超时放大，但默认扫描与批量回收仍受六类高频开销拖累：
+
+1. **同步子进程风暴**：发现候选、外部工作树枚举（`worktree list`）、`rev-parse`/`symbolic-ref`/`remote get-url`/`config` 在 82 目录真实工作树下合计触发 250+ 次顺序 `git` 启动（约 4.1 秒）→ 改为纯 FS 读取 `.git`/`commondir`/`HEAD`/`packed-refs`/`worktrees/*/gitdir`、`config` 及二进制 `index`（v2/v3，异常格式回退 `ls-files -s -v`），并将 `worktree prune` 与 `branch -d/-D` 按仓库批量合并。
+2. **良性 ignored 目录全展开**：保守模式 `ls-files -o -i` 会把 `node_modules`/`.build`/`target` 中数万至数十万文件全部展开后再按 `BENIGN_DIR_SEGMENTS` 丢弃 → 合并为单次 `git --no-optional-locks status --porcelain=v1 -z -unormal --no-renames --ignored=matching`，良性目录段直接跳过不进入，仅纯 JS 遍历非良性 ignored 目录检出凭据与嵌套仓库。
+3. **26GB SQLite 全表扫描与重复 realpath**：旧版每删一目录都重开 DB 并全表扫描 `subagents`（~477ms）与 5x `json_extract`（~332ms），还对 200+ 进程 cwd × N 目录做 N×M 次 `realpathSync`（~1.45s）→ 复用只读连接 + `PRAGMA data_version` 变更检测（未变更 ~0.02ms）、按 `child_thread_id`/`provider_thread_id` 索引按需查 `subagents`（~2.8ms）、父目录 `readdir` 缓存 + 预解析占用表 + 二分后代查找。
+4. **POSIX `lsof` 重复阻塞**：macOS 上单次 `lsof -d cwd -Fn` 耗时 150–450ms，批量 `--apply` 逐目录重拍导致 N 次全机扫描 → Linux 优先直读 `/proc`（~3ms），macOS 优先自检版 `libproc`（~21ms，自检不通过或缺失退回 `lsof -n -P -w`），与 DB/目录发现异步重叠；`--apply` 复查按批共享占用快照，直接绑定线程全部终结的目录复查跳过重扫。
+5. **跨树/跨仓串行**：改为两阶段异步并发——阶段 1A 并发本地检查，首棵干净树就绪即后台预启动该仓 `fetch --prune --no-tags --no-recurse-submodules`（跨仓并发、同仓共享 Promise、2 秒内复查不重复联网），纯 FS 匹配 `refs/remotes/origin/*` 精确 tip 免 `for-each-ref`。
+6. **大目录同步 `rmSync`**：默认 `--apply` 将工作树原子 `rename` 到 `<T3CODE_HOME>/.worktree-gc-trash/`（~0.1ms），由分离后台进程按全局并发信号量分片并行 unlink（跨挂载点自动回退同步并行删除）；`--purge-build --apply` 与 `--sync-delete` 强制同步并行删除，且 `--purge-build --apply` 同步清空遗留回收站确保磁盘空间立即可见。
+
+### 1. 标准小夹具复测（`t3-worktree-gc.bench.mjs`，3 树 × 4,000 文件 = 12,000 文件，3 轮中位数）
+
+| 模式 | dry-run | apply | 工作流 | 相对基线工作流 |
+|---|---:|---:|---:|---:|
+| baseline（`eb831d4`） | 570ms | 1,938ms | 2,508ms | 1.0x |
+| fast（`--disposable --apply`） | 128ms | 176ms | 176ms | **14.2x** |
+| delivered（3 次独立进程） | 283ms | 398ms | 398ms | **6.3x**（单树 133ms，含 ~40ms Node 启动） |
+
+### 2. 大规模依赖目录与占位清理（15 树 × 15,000 ignored 文件 = 225,000 文件 + 50 占位目录，本地 bare origin）
+
+| 模式 | dry-run | apply | 相对旧 apply | 相对旧工作流（33,932ms） |
+|---|---:|---:|---:|---:|
+| 旧版保守 GC（`eb831d4`） | 9,340ms | 24,591ms | 1.0x | 1.0x |
+| 新版保守 GC（默认原子移入回收站 + 后台清扫） | 434ms | 348ms | **70.8x** | **97.6x** |
+| 新版 `--disposable`（冷盘直接 apply） | — | 482ms | **51.0x** | **70.4x** |
+| 新版保守 GC `--sync-delete`（全部文件同步 unlink 完成） | 434ms | 5,527ms | **4.4x** | **6.1x** |
+
+- 纯 dry-run 扫描提速 **21.5x**（9,340ms → 434ms）。
+- 原子回收站模式在进程返回时目录已不存在、`git worktree prune` 与本地分支均已清理完成，实际文件块由分离后台进程并行回收；需要立即释放磁盘空间（如 `resource-check --reclaim`）时走 `--purge-build --apply` 或 `--sync-delete` 同步并行删除路径。
+
+### 3. 本机真实 `~/.t3/worktrees` 预演（82 目录、26GB `statev2.sqlite`、2 仓库 live GitHub fetch，只预演不删除）
+
+| 版本 | 墙钟总耗时 | 其中 GitHub fetch | 扣除 fetch 的本地耗时 | 结论一致性 |
+|---|---:|---:|---:|---|
+| 基线（`eb831d4`） | 13.92s | 4.51s（串行 2 仓） | ~9.41s | 82 目录（可删 66 / skip 16） |
+| 第三轮优化后 | 3.56s | 2.44s（并发 2 仓） | ~1.12s（**8.4x**） | 82 目录逐项判定完全一致 |
+
+### 第三轮回归验证
+
+`t3-worktree-gc.test.mjs` 27 项 + `t3-worktree-gc.verify.test.mjs` 7 项（共 34 项全绿，耗时从 64.6s 降至 ~14.4s），`resource-check.test.mjs` 5 项全绿，完整仓库 `node scripts/check.mjs` 与 `git diff --check` 通过。
+
 ## 真实慢路径与第二轮修复
 
 本机历史 `wtgc.log` 中，两个旧工作树共执行 36 次 `git cherry`，全部在约 15 秒超时，仅 cherry 累计 540.402 秒；超时后仍遍历各远端分支生成 diff、patch-id 和 log。日志记录的命令耗时共 772.437 秒。这是首轮小型夹具没有覆盖的真实慢路径，不能用下文的小夹具提速比例宣称它已解决。
