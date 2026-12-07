@@ -50,7 +50,7 @@ test("按题库顺序出队，各仓库轮流，空位与 perRun 封顶", () => 
   assert.equal(capped.picks.length, 1);
 });
 
-test("余位区分无启用仓库、不适配、预算和交接占池，预算外不查来源", () => {
+test("余位区分无启用仓库、不适配、预算，预算外不查来源", () => {
   const capacity = { environments: [env("e-pc", [2, 2])] };
   const cfg = { ...config, repos: [{ repo: MUS }, { repo: TMA, devices: ["mini"] }], limits: { perRun: 1, perDay: 0 } };
   const pool = { repos: { [MUS]: [entry("1"), entry("2")] } };
@@ -60,7 +60,7 @@ test("余位区分无启用仓库、不适配、预算和交接占池，预算�
     { heavy: "派活预算用尽，仍有待复核题目", general: "无启用的派活仓库" });
   assert.deepEqual(checked, ["1"]);
   assert.equal(reasons(plan({ capacity, config: cfg, pool: { repos: { [MUS]: [entry("3", { devices: ["mini"] })] } } })).heavy, "题库无适配题目");
-  assert.equal(reasons(plan({ capacity, config: cfg, pool, handoffs: [{ canonicalKey: MUS, targetEnvironmentId: "e-pc" }] })).heavy, "交接占池");
+  assert.equal(reasons(plan({ capacity, config: cfg, pool, handoffs: [{ canonicalKey: MUS, targetEnvironmentId: "e-pc" }] })).heavy, "派活预算用尽，仍有待复核题目");
 });
 
 test("待交接建线默认补编排入口，保留已有首行命令和接力原文", async () => {
@@ -106,14 +106,20 @@ test("同池仓库共享空位；过期、在派与设备不适配的题目跳�
   assert.deepEqual(q.picks.map((x) => x.entry.id), ["4"]);
 });
 
-test("待交接优先占同池空位；没有提示词或没空位的交接仍占住该池", () => {
+test("待交接优先占同池空位；剩余名额可派新题", () => {
   const h = (id, extra = {}) => ({ sourceThreadId: id, sourceLink: `<${id}>`, targetEnvironmentId: "e-pc", canonicalKey: MUS, waitingSince: "2026-11-01T00:00:00Z", ...extra });
   const p = plan({ handoffs: [h("a", { launch: { projectId: "e-pc-mus", title: "t", message: "m" } })], pool: { repos: { [MUS]: [entry("1")], [TMA]: [entry("9")] } } });
   assert.ok(p.handoffPlan[0].slot);
   assert.deepEqual(p.picks.map((x) => x.entry.id), ["9"], "heavy 被交接占用，general 照派");
   const waiting = plan({ handoffs: [h("b")], capacity: { environments: [env("e-pc", [2, 0])] }, pool: { repos: { [MUS]: [entry("1")] } } });
   assert.match(waiting.handoffPlan[0].blocked, /launch/);
-  assert.equal(waiting.picks.length, 0);
+  assert.equal(waiting.picks.length, 1);
+  assert.equal(waiting.handoffPlan[0].target, "pc/heavy");
+  const mixed = plan({ capacity: { environments: [env("e-pc", [3, 0])] },
+    handoffs: [h("waiting", { blocker: "等设备验证" }), h("ready", { launch: p.handoffPlan[0].handoff.launch })],
+    pool: { repos: { [MUS]: [entry("1"), entry("2"), entry("3")] } } });
+  assert.equal(mixed.handoffPlan[0].blocked, "等设备验证");
+  assert.deepEqual(mixed.picks.map((x) => x.entry.id), ["1", "2"]);
   const done = plan({ handoffs: [h("c", { launchedThreadLink: "x" })], pool: { repos: { [MUS]: [entry("1")] } } });
   assert.equal(done.picks.length, 1, "已建线的交接不再占池");
   const auth = plan({ handoffs: [h("d", { needsUser: "生产部署授权", launch: { projectId: "e-pc-mus", title: "t", message: "m" } })], pool: { repos: { [MUS]: [entry("1")] } } });

@@ -41,11 +41,11 @@ node <t3-patrol>/scripts/patrol-snapshot.mjs --capacity-only > /tmp/t3-dispatch-
 node <技能目录>/scripts/dispatch-queue.mjs --capacity /tmp/t3-dispatch-capacity.json [--user] > /tmp/t3-dispatch-queue.json
 ```
 
-脚本先给待交接建线，再各仓库轮流弹出题目，按快照实际空位与 `limits.perRun`、`limits.perDay` 余量封顶；每条派出都经绑定身份核验、跨环境查重、认领、渲染模板、建工作树线程、记账与回读。用户点名具体问题时，改写计划文件直接跑 `dispatch-launch.mjs --plan <文件>`（格式见脚本头注释）。
+脚本按等待时间给就绪交接各分一个目标池名额，等待前置或设备的交接留队且不占名额，再各仓库轮流弹出题目，按快照实际空位与 `limits.perRun`、`limits.perDay` 余量封顶；每条派出都经绑定身份核验、跨环境查重、认领、渲染模板、建工作树线程、记账与回读。用户点名具体问题时，改写计划文件直接跑 `dispatch-launch.mjs --plan <文件>`（格式见脚本头注释）。
 
 ### 出队结果
 
-- `handoffs[].blocked`：「等你授权」的交接不建线、不占池，原样进报告「需要你决定」；其余写明占用的池或缺什么。
+- `handoffs[].blocked`：「等你授权」的交接不建线、不占池，原样进报告「需要你决定」；其余按目标设备和池列明等待原因，设备不可达时列目标环境。
 - `launched[].pending`：工作树还在准备，认领与台账已保留，算派出成功，下一轮巡检核对。
 - `launched[].duplicate`：已有未结线程，题目已移出题库，报告附该线程 link。
 - `launched[].error`：身份核验或查重失败时未认领；主问题认领失败说明已被认领。建线失败或 run 已失败时脚本已归还认领（见 `released`），题目留在题库；巡检派活失败按 [巡检故障恢复](../t3-patrol/references/recovery.md#重试) 处理，独立派活按「派活模型」处理；已建线程在原线程续跑，恢复后对归还的问题重新认领并 `record` 到原线程。建线请求报错且无法确认是否已创建时，先按编号查重。

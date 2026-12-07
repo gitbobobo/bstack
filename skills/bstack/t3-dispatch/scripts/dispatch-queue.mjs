@@ -7,7 +7,7 @@
 // 顺序：
 //   1. 闸：config.mode 为 off、repos 为空或 ~/.config/bstack/PAUSE 存在时不出队；mode 为 dry-run 等同 --dry-run。
 //   2. 交接：pendingHandoffs 中带 launch 且未建线的，按 waitingSince 占目标设备同池空位建线，并回写 launchedThreadLink；
-//      没有 launch 或没空位的交接占住该池，同池不派新问题；带 needsUser（等用户授权）的不建线也不占池，即使写了 launch。
+//      每条就绪交接只用一个名额，等待前置或设备的交接保留在队列；带 needsUser（等用户授权）的不建线也不占池，即使写了 launch。
 //   3. 题库：各仓库轮流弹出未过期 ready 条目，设备取条目 devices 与配置 devices 的交集里第一个有空位的；
 //      弹出前复核来源：已关闭、出了 PR、离开准入状态或加了暂缓标签的移出题库，正文有更新的改回 pending 待重核，都不占空位。
 //   4. 派出复用 dispatch-launch（查重、认领、建线、记账、回读）；派出、已有线程或已被认领的从题库移除。
@@ -37,7 +37,7 @@ export function slotsOf(capacity) {
       if (!p.canonicalKey) continue;
       const pool = e.capacity.poolByRepo?.[p.canonicalKey] ?? "general";
       const key = `${e.environmentId}/${pool}`;
-      if (!slots.has(key)) slots.set(key, { environmentId: e.environmentId, alias: e.alias ?? e.label, pool, free: e.capacity.freeByRepo?.[p.canonicalKey] ?? 0, used: 0, handoff: false });
+      if (!slots.has(key)) slots.set(key, { environmentId: e.environmentId, alias: e.alias ?? e.label, pool, free: e.capacity.freeByRepo?.[p.canonicalKey] ?? 0, used: 0 });
     }
   }
   return slots;
@@ -59,20 +59,20 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
   const slots = slotsOf(capacity);
   const handoffPlan = [];
   for (const h of [...handoffs].filter((x) => !x.launchedThreadLink).sort((a, b) => Date.parse(a.waitingSince) - Date.parse(b.waitingSince))) {
-    if (h.needsUser) {
-      handoffPlan.push({ handoff: h, blocked: `等你授权：${h.needsUser}` });
-      continue;
-    }
     const hit = slotFor(capacity, slots, h.targetEnvironmentId, h.canonicalKey);
-    if (!hit) {
-      handoffPlan.push({ handoff: h, blocked: "目标环境不可达或没有该仓库项目" });
+    const target = hit ? `${hit.slot.alias}/${hit.slot.pool}` : h.targetEnvironmentId;
+    if (h.needsUser) {
+      handoffPlan.push({ handoff: h, target, blocked: `等你授权：${h.needsUser}` });
       continue;
     }
-    hit.slot.handoff = true;
+    if (!hit) {
+      handoffPlan.push({ handoff: h, target, blocked: "目标环境不可达或没有该仓库项目" });
+      continue;
+    }
     if (h.launch && hit.slot.free - hit.slot.used > 0) {
       hit.slot.used++;
-      handoffPlan.push({ handoff: h, slot: hit.slot });
-    } else handoffPlan.push({ handoff: h, blocked: h.launch ? `${hit.slot.alias}/${hit.slot.pool} 没有空位` : "未写 launch：研判确认可执行后补" });
+      handoffPlan.push({ handoff: h, target, slot: hit.slot });
+    } else handoffPlan.push({ handoff: h, target, blocked: h.launch ? `${hit.slot.alias}/${hit.slot.pool} 没有空位` : h.blocker || "未写 launch：研判确认可执行后补" });
   }
   const active = new Set(summary.active.map((e) => e.id));
   const queues = config.repos.map((r) => {
@@ -116,7 +116,7 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
   }
   function fits(alias, q) {
     const slot = slotForAlias(alias, q);
-    return !!slot && !slot.handoff && slot.free - slot.used > 0;
+    return !!slot && slot.free - slot.used > 0;
   }
   return { budget: Math.min(config.limits.perRun, dayLeft), handoffPlan, picks, dropped, recheck, slots: [...slots.values()] };
 }
@@ -124,7 +124,7 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
 export function idleOf(plan) {
   return plan.slots.filter((s) => s.free > s.used).map((s) => ({
     device: s.alias, pool: s.pool, free: s.free - s.used,
-    reason: s.handoff ? "交接占池" : !s.enabled ? "无启用的派活仓库"
+    reason: s.unlaunchedHandoff ? "交接建线失败，见交接结果" : !s.enabled ? "无启用的派活仓库"
       : s.unlaunched ? "有题目未建线，见派活结果" : s.budgetBlocked ? "派活预算用尽，仍有待复核题目" : "题库无适配题目",
   }));
 }
@@ -219,7 +219,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
     };
     const plan = queuePlan({ capacity, config, environments, pool: readPool().state, ledger: readLedger(), handoffs: state.pendingHandoffs, check });
     const out = { budget: plan.budget, dryRun, modelSelection, handoffs: [], launched: [], dropped: plan.dropped, recheck: plan.recheck };
-    for (const x of plan.handoffPlan) out.handoffs.push({ source: x.handoff.sourceLink, target: x.slot ? `${x.slot.alias}/${x.slot.pool}` : null, ...(x.blocked ? { blocked: x.blocked } : {}) });
+    for (const x of plan.handoffPlan) out.handoffs.push({ source: x.handoff.sourceLink, target: x.target, ...(x.blocked ? { blocked: x.blocked } : {}) });
     const launches = plan.picks;
     if (dryRun) {
       out.launched = launches.map((p) => ({ ...launchOf(p), device: p.alias, planned: true }));
@@ -237,6 +237,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
         } catch (e) {
           row.error = `交接建线失败：${e.message}`;
           x.slot.used--;
+          x.slot.unlaunchedHandoff = true;
         }
       }
       if (dirty) saveState(state);
