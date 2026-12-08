@@ -1,125 +1,22 @@
 ---
 name: create-ui-polish-skill
-description: 为当前仓库生成或升级界面打磨专用技能：完整的界面地图、按平台族划分的布局蓝图、截图工具和评分循环。
+description: 为当前仓库生成或升级界面打磨专用技能（地图、分族蓝图、截图与评分循环）。
 disable-model-invocation: true
 ---
 
-# create-ui-polish-skill
+生成仓库专用技能 `ui-polish-<app>`，供无上下文代理按地图分批截图评分、改界面时更新地图（命令/路径/名词全取自本仓，无占位符）。已有时直接走 [upgrade.md](references/upgrade.md)。
 
-为当前仓库生成专用技能 `ui-polish-<app>`。生成后的技能负责两件事：按界面地图一批批截图、评分，把界面改到达标；修改界面时顺手更新地图。
-
-生成的技能为下一个代理而写。它会在任务中途、对这个应用一无所知的情况下读到这份技能，所以每条命令、路径和名词都取自这个仓库，不留占位符。
-
-本技能的文件：
-
-- [`references/project-skill.md`](references/project-skill.md)：生成技能 `SKILL.md` 的模板。
-- [`references/map-format.md`](references/map-format.md)：界面地图格式，原样复制。
-- [`references/rubric.md`](references/rubric.md)：默认评分维度。
-- [`references/blueprint.md`](references/blueprint.md)：蓝图模板。
-- [`references/upgrade.md`](references/upgrade.md)：升级已有技能的步骤。
-- [`assets/review-calibrate.md`](assets/review-calibrate.md)、[`assets/review-polish.md`](assets/review-polish.md)：定调轮和打磨轮的评审提示词模板，原样复制。
-- [`assets/page.html`](assets/page.html)：截图对比和过程记录的网页模板，原样复制。
-- [`scripts/ui-map.mjs`](scripts/ui-map.mjs)：地图脚本，原样复制。
-- [`scripts/ui-shots.mjs`](scripts/ui-shots.mjs)：截图轮次脚本（校验、拼图、生成提示词、沿用分数、合并评审结果、生成网页），原样复制。
-
-仓库里已经有 `ui-polish-<app>` 时，这次运行是升级：按 [`references/upgrade.md`](references/upgrade.md) 走，不执行下面的步骤。
+## 文件与归属
+- 覆盖（原样复制，保 `assets/`、`scripts/`）：[map-format.md](references/map-format.md)、[review-calibrate.md](assets/review-calibrate.md)、[review-polish.md](assets/review-polish.md)、[page.html](assets/page.html)、[ui-map.mjs](scripts/ui-map.mjs)、[ui-shots.mjs](scripts/ui-shots.mjs)
+- 对齐模板：[project-skill.md](references/project-skill.md) → `SKILL.md`（「截图」填第 2 步入口）
+- 保留：[rubric.md](references/rubric.md)（已有标准改用；「评审补充」写背景/演示数据来历/额外要求）；`config.json`、`screens/`、[blueprints/](references/blueprint.md)（第 3–4 步）
 
 ## 步骤
-
-### 1. 读仓库
-
-从代码里找答案，只问用户代码里看不出来的事：
-
-- **平台和形态**：有哪些客户端，各自的源码目录；手机和平板这类形态差别大的分开算。
-- **平台族**：哪些平台的布局应当相近，比如桌面、手机、平板、电视、手表。按屏幕尺寸和交互方式（指针、触摸、遥控器、表冠）来分。同一套代码跑在多种形态上时，每种形态算一个平台，分别归入对应的族；例如一个鸿蒙客户端可以拆成手机、平板、电脑、手表四个平台。
-- **主题**：应用支持的全部主题，比如浅色、深色、透明。
-- **页面来源**：路由表、导航定义、已有的页面注册表或截图契约。
-- **截图工具**：仓库已有的截图命令、E2E 驱动、深链或 fixture 注入方式。
-- **设计文档**：各平台的 `AGENTS.md`、设计规范、已经确认的产品决定。
-- **设备分工**：仓库是否规定了哪台机器负责哪些平台。
-- **技能目录**：仓库放项目技能的位置，比如 `.agents/skills/`、`.claude/skills/`。都没有时用 `.agents/skills/`。
-
-完成标准：每一项都有答案，并注明出处文件。
-
-### 2. 准备截图工具
-
-目标是一条可复用的命令，能按 界面 × 主题 × 状态 截下任意一格，并满足 [`project-skill.md`](references/project-skill.md) 「截图」一节开头的三条要求：写清单、就绪断言、稳定。仓库已有截图工具就扩展它；没有就新建一个，提交进仓库，并接入仓库的统一命令入口。
-
-- 状态的注入要走应用真实的渲染路径，比如深链参数、演示数据、测试夹具。为截图另写的界面不算数。
-- 截图输出到仓库外，截图本身不提交。
-- 确认本机装有 ImageMagick 或 ffmpeg，`ui-shots` 用它拼图。
-- 本机能跑的平台各截一格，证明命令可用。本机跑不了的平台照样写好入口，在汇报里列为「未在本机验证」。
-
-完成标准：本机能跑的每个平台都截出过一张真实截图；状态栏这类易变区域已经写进 `manifest.json` 的 `ignore`。连拍两轮的比较放到第 7 步做，那时地图已经建好。
-
-### 3. 建立界面地图
-
-地图是后续流程的基础，要一次建全。按 [`map-format.md`](references/map-format.md) 写 `config.json` 和 `screens/<id>.json`。`config.json` 默认 `threshold` 为 9，`batchSize` 为 3。
-
-- **界面全集。** 逐个核对每个平台的：
-  - 路由表；
-  - 导航入口：标签栏、侧栏、菜单；
-  - 每一处弹出界面的代码：sheet、dialog、popover、确认框、全屏覆盖层；
-  - 首启和引导流程、设置的各级子页；
-  - 只有某个平台才有的界面。
-
-  仓库有页面注册表时以它为准，先运行 `ui-map sync-registry` 生成占位文件，再逐个补全。代码里存在、注册表里缺少的界面，补进注册表。
-- **状态全集。** 读每个界面代码里决定显示内容的分支，比如加载、空、错误、部分数据、离线、无权限或会员门禁、禁用、选中或多选、编辑中、长文本，每个分支是一个状态。第 2 步的截图工具还截不到的状态写进 `gaps`，并注明缺什么。
-- **其余字段。** `unsupported` 写明原因；`sources` 覆盖界面自身文件和它用到的共享样式；`priority` 按「首启、主页、播放这类核心路径为 1」来定。
-
-界面多时，每个平台客户端派一个只读子代理整理界面和状态清单，由你按 `id` 合并去重。
-
-完成标准：
-- 列出一份核对清单，每个路由键和每处弹出界面的代码都对应到某个界面，或者注明它属于哪个界面；
-- 每个界面都有从代码分支整理出的状态；
-- `ui-map check` 没有错误，也没有「注册表里有，地图里没有」。
-
-### 4. 写蓝图
-
-把界面按流程分组，比如首启与服务器、资料库浏览、播放、设置，每组按 [`blueprint.md`](references/blueprint.md) 写一张蓝图，界面的 `blueprint` 字段指向它。
-
-- 「共通」一节写全应用一致的信息结构、状态和产品约束；每个平台族写一节「布局」。
-- 布局写本族现有实现，逐个界面写到区块的顺序和相对位置，取自代码和设计文档。现有实现就是当前的决定；打磨时能改哪些部分，由每个界面第一次打磨时的定调轮交给用户确认，生成时不写打磨范围。
-- 同族平台不一致、文档里也没有结论的地方，标为「待定」并列出各平台的现状，留给用户决定。不同族之间的布局差异是正常的，不算待定。
-- 已确认的产品决定写进「产品约束」，注明出处。
-- 再从代码里找评审员看图容易误判的设计，也写进「产品约束」并注明出处文件：用户可以单独配置、会盖过主题效果的选项（比如独立的背景设置）；有业务含义的标记和徽标（比如表示同步或下载状态的圆点）；演示数据里大量重复出现的元素。评审员不知道这些，就会建议删掉或统一它们。
-
-完成标准：每个界面都指向一张蓝图，每张蓝图对这些界面涉及的每个平台族都有一节布局，且这一节写出了每个界面的区块顺序；第 1 步找到的每份设计文档里的确认决定，都写进了相关蓝图的「产品约束」或「布局」并注明出处；每处「待定」都列进汇报。
-
-### 5. 生成技能
-
-在仓库的技能目录下建 `ui-polish-<app>/`：
-
-生成的文件分两类，升级时按这个归属处理：
-
-| 文件 | 归属 | 来源 |
-|---|---|---|
-| `map-format.md`、`assets/`、`scripts/ui-map.mjs`、`scripts/ui-shots.mjs` | 本技能，升级时覆盖 | 原样复制 |
-| `SKILL.md` | 仓库，升级时按模板逐节对齐 | 按 [`project-skill.md`](references/project-skill.md) 填写，「截图」一节写第 2 步的真实命令和做法 |
-| `rubric.md` | 仓库，升级时保留 | 从 [`rubric.md`](references/rubric.md) 复制；仓库已有评分标准时改用仓库的。「评审补充」写应用背景、演示数据的来历和本仓库对评审员的额外要求 |
-| `config.json`、`screens/`、`blueprints/` | 仓库，升级时保留 | 第 3、4 步的产物。`config.json` 的 `families` 取第 1 步整理出的平台族 |
-
-完成标准：表里的文件都在，生成的目录里搜不到 `{{`。
-
-### 6. 接入日常修改
-
-- 在仓库根 `AGENTS.md` 加一行指针，说明新增、修改、删除界面后按 `ui-polish-<app>` 的「修改界面之后」一节更新地图。
-- 把 `ui-map check` 接进仓库已有的 lint 或门禁入口，不加 `--strict`：过期只做提示，不阻断提交。
-
-### 7. 跑通一次
-
-请用户指定评审员。按生成的技能「打磨一批」走一遍，只做一个界面：运行 `ui-map next --count 1 --platform <本机平台>`，截进 `round-1`，依次运行 `ui-shots verify`、`ui-shots prepare`（这是定调轮），把 `prompt.md` 发给评审员，`ui-shots merge`，用 `ui-shots page` 把定调网页交给用户确认打磨范围并写进蓝图。再按「修改」「复评」走一个打磨轮到 `round-2`，最后运行 `ui-shots page round-1 round-2`、`ui-map record --from` 和 `ui-map check`。另外不改代码再截一轮，运行 `ui-shots compare` 比较；有不一致的格子，就把变化的区域补进 `ignore` 或者消除它，做不到的写进「截图」一节。哪一步走不通，就修生成的技能或截图工具，然后从那一步重新走。
-
-完成标准：这个界面在蓝图里有用户确认过的打磨范围，地图里有了带画面哈希的真实分数，汇报网页里能看到两轮截图对比和 `changes.json` 的采纳记录，`ui-map check` 没有错误，`compare` 全部一致或者不稳定的原因已经写明，执行时没有用到技能里没写的步骤。
-
-### 8. 汇报
-
-汇报以下内容：
-
-- 生成的技能路径；
-- 界面数、状态数和格子数；
-- `gaps` 汇总；
-- 蓝图里的「待定」项；
-- 截图工具新增或扩展了什么，哪些平台未在本机验证；
-- 第 7 步的结果；
-- 接入门禁的位置。
+1. **读仓库**（从代码取证，仅未明处问用户，每项注出处）：客户端与平台（手机/平板及多形态按形态拆）及按屏宽/交互（指针/触摸/遥控/表冠）归族；全部主题、路由/导航/注册表/截图契约与已有截图/E2E/深链/fixture；各平台 `AGENTS.md`、设计规范、已确认决定、机器-平台分工、技能目录（默认 `.agents/skills/`）。
+2. **准备截图工具**：产出可复用命令按界面×主题×状态截任意格，满足 [project-skill.md](references/project-skill.md)「截图」三条（扩展已有或新建统一入口，走真实渲染路径不写假页，图落仓外不提交，装 ImageMagick 或 ffmpeg）。本机可跑平台各截一格验通并将易变区入 `manifest.json` `ignore`，跑不了的写入口并标「未在本机验证」。
+3. **建立界面地图**：按 [map-format.md](references/map-format.md) 建 `config.json`（默认 threshold=9、batchSize=3、families 取第 1 步）与 `screens/<id>.json`。逐平台查路由/导航/全弹层（sheet/dialog/popover/确认框/全屏覆盖）/首启引导/设置子页/独有页（有注册表先 `ui-map sync-registry`，漏登补回）；状态取代码渲染分支（加载/空/错/离线/门禁/禁用/选中/编辑/长文本等，截不到写 gaps）；填 unsupported、sources（含共享样式）、核心 priority=1；界面多按平台派只读子代理采集去重。完成：附路由/弹层核对清单，`ui-map check` 无错无漏。
+4. **写蓝图**：按流程依 [blueprint.md](references/blueprint.md) 写蓝图并填 `blueprint`。「共通」写一致信息结构/状态/产品约束（含已确认决定及易误判设计：盖主题独立配置、业务圆点/徽标、演示数据重复，注出处）；各族「布局」写逐界面区块顺序与相对位置（不写打磨范围，留首轮定调）。同族不一致标「待定」列现状（跨族差异不算）。完成：全界面有蓝图、覆盖各族区块顺序、决定入约束、「待定」入汇报。
+5. **生成技能**：按「文件与归属」建 `ui-polish-<app>/`，文件齐且无 `{{`。
+6. **接入日常修改**：根 `AGENTS.md` 加一行指针（增删改界面后按 `ui-polish-<app>`「修改界面之后」更新地图）；将 `ui-map check`（不加 `--strict`）接入 lint/门禁。
+7. **跑通一次**：请用户指定评审员，按生成技能「打磨一批」用 `ui-map next --count 1 --platform <本机平台>` 走通单界面（定调确认→复评→两轮 page→record→check）。另不改代码连拍两轮 `ui-shots compare`，差异补 ignore 或消除（做不到写入「截图」）。遇阻修技能/工具重跑；完成：蓝图有范围、地图有带哈希分、网页含两轮对比与 changes.json、check 无错、compare 一致或明因、未用技能外步骤。
+8. **汇报**：技能路径、界面/状态/格数、gaps、蓝图「待定」、截图工具增改与未验证平台、第 7 步结果、门禁位置。
