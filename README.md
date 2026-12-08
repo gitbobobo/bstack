@@ -34,7 +34,7 @@ T3 Code 多 harness 编排：从实现/顾问两类固定档位的模型池选 h
 
 ### t3-patrol
 
-定时巡检各 T3 环境的业务线程：维护命名、恢复故障，只替巡检派出或交接创建的线程推进 PR 和收尾。[SKILL.md](skills/bstack/t3-patrol/SKILL.md)
+定时巡检各 T3 环境的业务线程：维护命名、恢复故障、结案已合并且无后续项的线程，只替巡检派出或交接创建的线程推进 PR 和收尾。[SKILL.md](skills/bstack/t3-patrol/SKILL.md)
 
 ### t3-dispatch
 

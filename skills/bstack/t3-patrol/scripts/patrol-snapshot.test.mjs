@@ -59,7 +59,11 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
         else if (name === "t3_project_list") data = { projects: [{ id: "p", repositoryIdentity: { canonicalKey: REPO } }], nextCursor: null };
         else if (name === "list_thread_pull_requests") {
           detailReads.push(a.threadId);
-          data = { pullRequests: [] };
+          data = {
+            pullRequests: a.threadId === "merged-counted"
+              ? [{ state: "merged", repository: "owner/heavy", number: 846 }]
+              : [],
+          };
         }
         else if (name === "t3_thread_read") {
           reads.push(a.threadId);
@@ -196,14 +200,40 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
       assert.ok(e.openThreads.some((x) => x.id === "impl0"), "派活查重仍保留非巡检线程");
       continue;
     }
-    assert.deepEqual(e.maintenance.map((x) => x.id).sort(), ["background", "impl0", "impl3"]);
+    assert.deepEqual(e.maintenance.map((x) => x.id).sort(), ["background", "impl0", "impl3", "merged"]);
     assert.equal(e.maintenance.find((x) => x.id === "impl0").fault, "stalled-queued");
     assert.equal(e.maintenance.find((x) => x.id === "impl0").queuedRunId, "queued-1");
     assert.equal(e.maintenance.find((x) => x.id === "impl3").fault, "failed");
     assert.equal(e.maintenance.find((x) => x.id === "background").needsRename, true);
+    assert.equal(e.maintenance.find((x) => x.id === "merged").mergedCloseout, true);
+    assert.deepEqual(e.maintenance.find((x) => x.id === "merged").prs, ["owner/heavy#11:merged"]);
     for (const key of ["candidates", "needsWatchThreads", "convergenceAuditThreads"]) {
       assert.ok(!e[key].some((x) => protectedIds.includes(x.id)), key);
     }
+  }
+  // 列表仅给 pullRequestCount=1/openPullRequestCount=0 时通过 list_thread_pull_requests 识别已合并结案，并受 hold.recheckAt 增量压制。
+  const oldAt = new Date(Date.now() - 3600000).toISOString();
+  top.push(thread("merged-counted", "排查 CarPlay 播放无声根因", "completed", {
+    pullRequests: [], pullRequestCount: 1, openPullRequestCount: 0, latestRunId: "run-7", updatedAt: oldAt,
+  }));
+  writeFileSync(stateFile, JSON.stringify({
+    lastRound: { snapshotAt: now, lastFullAt: now, handoffQueueVersion: 1 },
+    pendingHandoffs: [],
+    threads: { "mini/merged-counted": { kind: "none", action: "none", recheckAt: new Date(Date.now() + 3600000).toISOString() } },
+  }));
+  {
+    const { stdout } = await exec(process.execPath, [script, "--self", "self"], { env, timeout: 15000 });
+    const e = JSON.parse(stdout).environments[0];
+    assert.ok(!e.maintenance.some((x) => x.id === "merged-counted"), "增量轮且无新活动时受 hold.recheckAt 压制");
+  }
+  {
+    const { stdout } = await exec(process.execPath, [script, "--self", "self", "--full"], { env, timeout: 15000 });
+    const e = JSON.parse(stdout).environments[0];
+    const mc = e.maintenance.find((x) => x.id === "merged-counted");
+    assert.ok(mc, "全量轮照常复核已合并待结案的自建线程");
+    assert.equal(mc.mergedCloseout, true);
+    assert.equal(mc.latestRunId, "run-7");
+    assert.deepEqual(mc.prs, ["owner/heavy#846:merged"]);
   }
   assert.deepEqual(errors, []);
 });

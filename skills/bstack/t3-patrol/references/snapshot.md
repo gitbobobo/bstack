@@ -4,7 +4,7 @@
 
 ## 字段与分诊约定
 完整结构与规则见`patrol-snapshot.mjs`/`patrol-triage.mjs`/`patrol-capacity.mjs`：
-- **计数与范围**：汇报仅引`checks`。`patrolExcluded`仅维护（异常进maintenance），照常占容量与查重；`candidates`已剔除排除项/子代理/无工作树模板/Fast Ship审查/探测/本线程（剔除数delegatedExcluded）。
+- **计数与范围**：汇报仅引`checks`。`patrolExcluded`仅维护（命名/故障/已合并待结案进`maintenance`），照常占容量与查重；`candidates`已剔除排除项/子代理/无工作树模板/Fast Ship审查/探测/本线程（剔除数delegatedExcluded）。
 - **PR与清单**：`prHealth.reviewsOnHead`不含PENDING/请求审查，`latestAt>lastMsgAt`标`(stale)`；`failedThreads`含`source:"filtered"|"maintenance"`（不含探测/Fast Ship审查）；`needsWatchThreads`由start代挂；`needsRenameThreads`标raw/wide/stale-id。
 - **容量**：仅执行中占heavy/general；`blocked`（低磁盘/等资源）非空`freeByRepo`全0；`unverifiedThreads`保守占位；`--capacity-only`仅出容量/projects/openThreads。
 - **分诊**：持续原因（停驻超时/消息沉默/久审/检查超时/HEAD无审查与检查/等待类待交接）在`hold.recheckAt`前压为静默「等待中」（`needsUser`交接仍呈报）；`triage.fullEveryHours`全量兜底。

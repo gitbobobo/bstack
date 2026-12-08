@@ -409,12 +409,34 @@ async function snapshotEnv(env, ctx) {
       return { ...t, ...fault };
     }
     const naming = renameOf(t.title, (t.pullRequests ?? []).filter((p) => p.source === "created").map((p) => `${p.repository}#${p.number}:${p.state}`));
-    const [health, idle] = await Promise.all([
+    const maybeMerged = !LIVE.has(t.status) && (
+      ((t.pullRequestCount ?? 0) > 0 && (t.openPullRequestCount ?? 0) === 0)
+      || ((t.pullRequests ?? []).some((p) => p.state === "merged") && !(t.pullRequests ?? []).some((p) => p.state === "open"))
+    );
+    const [health, idle, livePrsResp] = await Promise.all([
       inspectMaintenance(t, scope, ctx.cfg.thresholds, now),
       idleStateOf(scope, t, ctx),
+      maybeMerged ? call("list_thread_pull_requests", { threadId: t.threadId, ...scope }).catch(() => null) : null,
     ]);
-    const item = { id: t.threadId, title: clip(t.title, 80), link: t.link, status: t.status, scope: "maintenance", ...naming, ...health };
-    if (health.fault || naming.needsRename || health.error) maintenance.push(item);
+    const prList = livePrsResp?.pullRequests?.length ? livePrsResp.pullRequests : (t.pullRequests ?? []);
+    const mergedPrs = prList.filter((p) => p.state === "merged").map((p) => `${p.repository}#${p.number}:merged`);
+    const mergedCloseout = Boolean(!LIVE.has(t.status) && !prList.some((p) => p.state === "open") && mergedPrs.length);
+    const hold = ctx.state.threads[threadKey(env.environmentId, t.threadId)] ?? null;
+    const sinceMs = ctx.round.full ? null : (Date.parse(ctx.round.since ?? "") || null);
+    const updatedMs = Date.parse(t.updatedAt ?? "") || 0;
+    const heldMerged = Boolean(
+      mergedCloseout && !health.fault && !naming.needsRename && !health.error
+      && hold?.recheckAt && Date.parse(hold.recheckAt) > now
+      && sinceMs !== null && updatedMs <= sinceMs,
+    );
+    const item = {
+      id: t.threadId, title: clip(t.title, 80), link: t.link, status: t.status, scope: "maintenance",
+      ...(t.latestRunId ? { latestRunId: t.latestRunId } : {}),
+      ...(mergedCloseout ? { mergedCloseout: true, prs: mergedPrs } : {}),
+      ...(hold ? { hold } : {}),
+      ...naming, ...health,
+    };
+    if (health.fault || naming.needsRename || health.error || (mergedCloseout && !heldMerged)) maintenance.push(item);
     patrolExcluded.push({ id: item.id, title: item.title, link: item.link, reason: "无派出或交接目标台账" });
     idleStates.set(t.threadId, idle);
     return null;

@@ -89,10 +89,13 @@ export function packOf(snap, { dir, batches, watch = [], dispatch }) {
 }
 
 export const recoveryMessage = "【巡检恢复】请在原工作区核对已有工作，恢复到故障前的中断点，保留排队中的用户指令。本次维护只核验恢复情况。";
+export const deviceCheckMessage = "【巡检】收结前核查设备锁：请调用无参 device_list；若有 open 会话请按 hostId/deviceId 逐个 device_close（Simlock/EAS 传 shutdown:true），再调用一次无参 device_list 回报 open 列表与失败项。不要做其他改动，也不要等我确认。";
 
 const QUEUED_STATUS = new Set(["preparing", "queued", "starting"]);
+const LIVE_STATUS = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 const isSettleCandidate = (it) => {
-  if (it.kind === "maintenance" || it.kind === "rename") return false;
+  if (it.kind === "rename") return false;
+  if (it.kind === "maintenance") return Boolean(it.mergedCloseout);
   const hasOpen = (it.prHealth ?? []).length > 0 || (it.prs ?? []).some((p) => /:open\b/.test(p));
   const hasMerged = (it.prs ?? []).some((p) => /:merged\b/.test(p));
   if (it.pendingHandoff?.launchedThreadLink && it.handoffTarget?.hasWorkActivity) return true;
@@ -181,6 +184,7 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
     context: contextOf(snap),
     items, out,
     ...(batch.items.some((i) => i.kind === "maintenance") ? { maintenanceRecoveryMessage: recoveryMessage } : {}),
+    ...(batch.items.some((i) => i.kind === "maintenance" && i.mergedCloseout) ? { maintenanceDeviceCheckMessage: deviceCheckMessage } : {}),
     commands: {
       evidence: `node ${join(SCRIPTS, "patrol-evidence.mjs")} --thread <threadId>@${batch.environmentId} [--pr <owner/repo#N>@<PR URL>] [--after <position>] [--queue] [--devices]`,
     },
@@ -188,6 +192,8 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
 }
 
 // 执行边界以快照身份为准，整批校验先于任何副作用。
+const isAllowedSendArgs = (args) => !Object.keys(args ?? {}).some((k) => !["threadId", "environmentId", "mode", "message"].includes(k));
+
 export function validateMaintenance(snap, decisions, managed = managedKeys()) {
   const restricted = new Map();
   for (const env of snap.environments ?? []) {
@@ -201,28 +207,46 @@ export function validateMaintenance(snap, decisions, managed = managedKeys()) {
     for (const h of [d.handoff, d.handoffResolve].filter(Boolean)) {
       if (!managed.has(sourceKey(h)) || restricted.has(sourceKey(h))) throw new Error("maintenance 禁止交接");
     }
-    if (item && (d.handoff || d.handoffResolve || d.closeout || !["none", "report", "rename", "send", "interrupt"].includes(d.action))) throw new Error("maintenance 动作越界");
+    if (item) {
+      const allowedActions = item.mergedCloseout
+        ? ["none", "report", "rename", "send", "interrupt", "settle"]
+        : ["none", "report", "rename", "send", "interrupt"];
+      const badCloseout = d.closeout && (!item.mergedCloseout || d.action !== "settle" || d.closeout.outcome !== "no-followup");
+      if (d.handoff || d.handoffResolve || badCloseout || !allowedActions.includes(d.action)) throw new Error("maintenance 动作越界");
+    }
     for (const c of d.calls ?? []) {
       const target = threadKey(c.args?.environmentId, c.args?.threadId);
       if (!item && !restricted.has(target) && (!c.args?.threadId || managed.has(target))) continue;
       if (!item || key !== target) throw new Error("maintenance 调用目标不符");
       if (item.needsRename && c.tool === "t3_thread_update" && c.args.action === "rename" && hasRef(c.args.title)) continue;
-      if (c.tool === "t3_thread_send" && (c.args.message !== recoveryMessage || Object.keys(c.args).some((k) => !["threadId", "environmentId", "mode", "message"].includes(k)))) throw new Error("maintenance 续跑只允许研判输入中的恢复消息");
+      if (item.mergedCloseout && d.action === "settle" && isSettle(c) && d.closeout?.outcome === "no-followup" && hasRef(d.closeout?.evidenceRef) && hasRef(d.closeout?.deviceRef)) continue;
+      if (item.mergedCloseout && d.action === "send" && c.tool === "t3_thread_send" && c.args.message === deviceCheckMessage && isAllowedSendArgs(c.args)) continue;
+      if (c.tool === "t3_thread_send" && (c.args.message !== recoveryMessage || !isAllowedSendArgs(c.args))) throw new Error("maintenance 续跑只允许研判输入中的恢复或设备锁核验消息");
       if (item.fault && ["send", "interrupt"].includes(d.action) && hasRef(d.recoveryEvidence) && ["t3_thread_interrupt", "t3_thread_send"].includes(c.tool)) continue;
-      throw new Error("maintenance 只允许命名或有证据的故障恢复");
+      throw new Error("maintenance 只允许命名、有证据的故障恢复或已合并无后续项结案");
     }
   }
 }
 
 export async function refreshRecovery(snap, d, read = call) {
   const item = snap.environments.find((e) => e.environmentId === d.environmentId)?.maintenance?.find((m) => m.id === d.threadId);
-  if (!item || !(d.calls ?? []).some((c, i) => !d.results?.[i]?.ok && c.tool !== "t3_thread_update")) return;
+  const pendingCalls = (d.calls ?? []).filter((c, i) => !d.results?.[i]?.ok && c.tool !== "t3_thread_update");
+  if (!item || !pendingCalls.length) return;
   const scope = { environmentId: d.environmentId };
   const r = await read("t3_thread_read", { ...scope, threadId: d.threadId, limit: 1, maxCharsPerItem: 1 });
-  const health = await inspectMaintenance({ ...r.thread, threadId: d.threadId }, scope, snap.config.thresholds, Date.now(), read);
-  if (!item.faultRunId || health.faultRunId !== item.faultRunId || health.fault !== item.fault ||
-      health.lastActivityAt !== item.lastActivityAt || health.queuedRunId !== item.queuedRunId || r.thread?.status !== item.status) {
-    throw new Error("maintenance 故障证据已变化或缺少 run 身份，请重新研判");
+  const hasRecoveryCall = pendingCalls.some((c) => c.tool === "t3_thread_interrupt" || (c.tool === "t3_thread_send" && c.args?.message === recoveryMessage));
+  if (hasRecoveryCall) {
+    const health = await inspectMaintenance({ ...r.thread, threadId: d.threadId }, scope, snap.config.thresholds, Date.now(), read);
+    if (!item.faultRunId || health.faultRunId !== item.faultRunId || health.fault !== item.fault ||
+        health.lastActivityAt !== item.lastActivityAt || health.queuedRunId !== item.queuedRunId || r.thread?.status !== item.status) {
+      throw new Error("maintenance 故障证据已变化或缺少 run 身份，请重新研判");
+    }
+  }
+  const hasCloseoutCall = pendingCalls.some((c) => isSettle(c) || (c.tool === "t3_thread_send" && c.args?.message === deviceCheckMessage));
+  if (hasCloseoutCall) {
+    if (LIVE_STATUS.has(r.thread?.status) || (item.latestRunId && r.thread?.latestRunId !== item.latestRunId)) {
+      throw new Error("maintenance 线程已有新活动，请重新研判");
+    }
   }
 }
 
@@ -476,7 +500,11 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
       if (state.lastRound?.snapshotAt && Date.parse(snap.generatedAt) < Date.parse(state.lastRound.snapshotAt)) {
         throw new Error(`拒绝提交过期轮次：本轮快照 ${snap.generatedAt} 早于已记账水位 ${state.lastRound.snapshotAt}`);
       }
-      const alive = new Set((snap.environments ?? []).flatMap((e) => (e.candidates ?? []).map((c) => threadKey(e.environmentId, c.id))));
+      const alive = new Set((snap.environments ?? []).flatMap((e) => [
+        ...(e.candidates ?? []).map((c) => threadKey(e.environmentId, c.id)),
+        ...(e.maintenance ?? []).map((m) => threadKey(e.environmentId, m.id)),
+        ...(e.patrolExcluded ?? []).map((x) => threadKey(e.environmentId, x.id)),
+      ]));
       validateMaintenance(snap, decisions);
       recordDecisions(state, decisions.filter((d) => alive.has(threadKey(d.environmentId, d.threadId))), { alive });
       commitRound(state, snap);
