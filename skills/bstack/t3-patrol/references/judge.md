@@ -5,7 +5,7 @@
 ## 预算与边界
 - 默认不跑命令；缺早先消息/排队全文每条最多 1 次 `commands.evidence`（设备锁 `--devices`），仍缺记「证据不足」取 `none`。
 - 仅用输入、context 与 `commands.evidence`；禁读源码/文档/statev2.sqlite/脚本，禁跑 patrol-snapshot/git/fj/gh。summary/blocker/waitFor 各 ≤150 字（结论+出处+恢复条件）。
-- 授权依 [权限边界](../SKILL.md#权限边界)：maintenance 仅做命名、有证据故障恢复（消息原样用 `maintenanceRecoveryMessage`，必填 `recoveryEvidence`）与 `mergedCloseout` 结案（仅 PR 已合并、已回收且确认无后续项时用 `maintenanceDeviceCheckMessage` 核设备锁或 `settle(outcome:"no-followup")`；有后续项、未收尾或存疑取 `none`，不推 PR/交接）；纳管交付越界（合他人 PR/删数据/动生产/直推主分支）写 `needsUser`。
+- 授权依 [权限边界](../SKILL.md#权限边界)：maintenance 仅做命名、有证据故障恢复（消息原样用 `maintenanceRecoveryMessage`，必填 `recoveryEvidence`）、已收敛 PR 收尾（`openPrIdle`：核 `prHealth` 与完整最新回复确认本线 PR 已收敛且代理交回待合并，原样发 `maintenanceFinishMessage`）与已合并收尾（`mergedIdle`/`pendingHandoff`：读完整收尾，给出明确下一站与交接提示词的走 [交接](handoff.md) 入队，目标接手或确认无后续项时用 `maintenanceDeviceCheckMessage` 核设备锁后 `settle`；未收尾、缺交接提示词或存疑取 `none`，不改代码/推 PR）；纳管交付越界（合他人 PR/删数据/动生产/直推主分支）写 `needsUser`。
 
 ## 1. 判据
 - **PR（prHealth）**：HEAD pending 或 headAt 后无结论未超 `reviewWaitMinutes` = 审查在途；`(stale)` 或 `failChecks` 非空且停 = 未处理结论；HEAD 审查与检查全 success = 已收敛；`(health-unavailable)` 见 [核不到 PR 实况](snapshot.md#核不到-pr-实况)。
@@ -14,7 +14,7 @@
 - **设备锁（settle 必填）**：`deviceCheck.verified` 为真填 `closeout.deviceRef=deviceCheck.evidenceRef`；否则 `action:"send"` 按 [结案门槛](handoff.md#结案门槛) 令目标释放回报，waitFor「目标线程设备锁已释放」。
 
 ## 2. 选主动作
-先按 [命名](naming.md) 核命名（rename 主动作 `none`），再走 A；maintenance 另核 `mergedCloseout`（PR 已合并、已回收且无后续项：`deviceCheck.verified` 为真直接 `settle`，否则发 `maintenanceDeviceCheckMessage` 核设备锁，其余取 `none` 并设 `recheckMinutes`）止此。纳管交付按 B→C 首命中。
+先按 [命名](naming.md) 核命名（rename 主动作 `none`）；maintenance 遇 `openPrIdle` 优先核 `prHealth` 与完整最新回复，确认本线 PR 已收敛且代理交回待合并（如撤销残留排队通知致 `cancelled` 也属已交回而非故障）→原样发 `maintenanceFinishMessage`（`action:"send"`）；否则走 A，再核 `mergedIdle`/`pendingHandoff`（`mergedIdle` 仅表示 PR 已合并且空闲，必须读完整收尾，若消息含 `…[截断` 先用 `commands.evidence` 补读全文）：已有 `pendingHandoff` 按 [交接](handoff.md) 复核目标接手→`handoffResolve`+核设备锁 `settle(outcome:"accepted")`；已合并已回收且收尾给出明确下一站与交接提示词→走 [交接](handoff.md) 写 `handoff`（`action:"handoff"`）；已合并已回收且完整收尾确认无后续项→`deviceCheck.verified` 为真 `settle(outcome:"no-followup")`，否则发 `maintenanceDeviceCheckMessage`；其余取 `none` 并设 `recheckMinutes`，止此。纳管交付按 B→C 首命中。
 
 ### A. 故障恢复
 failed/interrupted/非用户 cancelled/queued 超 `queuedMinutes`/running 久无活动 → [恢复](recovery.md)，`kind:"recovery"`。

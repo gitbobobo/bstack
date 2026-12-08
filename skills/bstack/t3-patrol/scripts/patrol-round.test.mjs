@@ -131,14 +131,16 @@ test("旧版批处理入口不能绕过结案校验", async () => {
 });
 
 test("维护按快照与台账约束工具、目标和交接，研判自报权限无效", async () => {
-  const { validateMaintenance, recoveryMessage, deviceCheckMessage } = await import("./patrol-round.mjs");
+  const { validateMaintenance, recoveryMessage, deviceCheckMessage, finishMessage } = await import("./patrol-round.mjs");
   const s = snap();
   const env = s.environments[0];
   env.maintenance = [
     { id: "user", needsRename: true, fault: "failed" },
-    { id: "merged-user", mergedCloseout: true, latestRunId: "run-7" },
+    { id: "merged-user", mergedIdle: true, latestRunId: "run-7" },
+    { id: "open-pr-user", openPrIdle: true, latestRunId: "run-9" },
+    { id: "handoff-user", pendingHandoff: { sourceEnvironmentId: "e1", sourceThreadId: "handoff-user" }, latestRunId: "run-8" },
   ];
-  env.patrolExcluded = [{ id: "user" }, { id: "merged-user" }, { id: "healthy" }];
+  env.patrolExcluded = [{ id: "user" }, { id: "merged-user" }, { id: "open-pr-user" }, { id: "handoff-user" }, { id: "healthy" }];
   const args = { environmentId: "e1", threadId: "user" };
   const d = { ...args, action: "send", recoveryEvidence: "最新 run 失败且用户未要求暂停" };
   const check = (patch) => validateMaintenance(s, [{ ...d, ...patch }], new Set(["e1/managed"]));
@@ -146,33 +148,51 @@ test("维护按快照与台账约束工具、目标和交接，研判自报权�
   const mergedArgs = { environmentId: "e1", threadId: "merged-user" };
   const mergedSettle = { tool: "t3_thread_organize", args: { ...mergedArgs, action: "settle" } };
   const mergedDeviceSend = { tool: "t3_thread_send", args: { ...mergedArgs, mode: "auto", message: deviceCheckMessage } };
+  const openPrArgs = { environmentId: "e1", threadId: "open-pr-user" };
+  const openPrFinishSend = { tool: "t3_thread_send", args: { ...openPrArgs, mode: "auto", message: finishMessage } };
+  const handoffArgs = { environmentId: "e1", threadId: "handoff-user" };
+  const handoffSettle = { tool: "t3_thread_organize", args: { ...handoffArgs, action: "settle" } };
   check({ calls: [send] });
   check({ action: "none", calls: [{ tool: "t3_thread_update", args: { ...args, action: "rename", title: "排查 同步" } }] });
   check({ threadId: "merged-user", action: "send", recoveryEvidence: "", calls: [mergedDeviceSend] });
+  check({ threadId: "open-pr-user", action: "send", recoveryEvidence: "", calls: [openPrFinishSend] });
+  check({
+    threadId: "merged-user", action: "handoff", recoveryEvidence: "",
+    handoff: { sourceEnvironmentId: "e1", sourceThreadId: "merged-user", targetEnvironmentId: "e2", task: "下一站 Mac mini" },
+  });
   check({
     threadId: "merged-user", action: "settle", recoveryEvidence: "",
     closeout: { outcome: "no-followup", evidenceRef: "PR #846 已合并并回收且无后续段", deviceRef: "device_list open=[]" },
     calls: [mergedSettle],
   });
+  check({
+    threadId: "handoff-user", action: "settle", recoveryEvidence: "",
+    handoffResolve: { sourceEnvironmentId: "e1", sourceThreadId: "handoff-user", outcome: "accepted", evidenceRef: "目标线程已接手" },
+    closeout: { outcome: "accepted", evidenceRef: "目标线程已接手", deviceRef: "device_list open=[]" },
+    calls: [handoffSettle],
+  });
   for (const patch of [
     { calls: [{ ...send, args: { ...args, message: "合并 PR" } }] },
     { calls: [{ ...send, args: { ...args, message: deviceCheckMessage } }] },
+    { calls: [{ ...send, args: { ...args, message: finishMessage } }] },
     { recoveryEvidence: "", calls: [send] }, { action: "settle" }, { handoff: {} }, { handoffResolve: {} },
-    { threadId: "merged-user", action: "settle", closeout: { outcome: "accepted", evidenceRef: "x", deviceRef: "y" }, calls: [mergedSettle] },
+    { threadId: "open-pr-user", action: "send", calls: [{ tool: "t3_thread_send", args: { ...openPrArgs, message: "直接合并" } }] },
+    { threadId: "open-pr-user", action: "settle", closeout: { outcome: "no-followup", evidenceRef: "x", deviceRef: "y" }, calls: [{ tool: "t3_thread_organize", args: { ...openPrArgs, action: "settle" } }] },
+    { threadId: "merged-user", action: "settle", closeout: { outcome: "release-deferred", evidenceRef: "x", deviceRef: "y" }, calls: [mergedSettle] },
     { threadId: "merged-user", action: "settle", closeout: { outcome: "no-followup", evidenceRef: "x" }, calls: [mergedSettle] },
     { threadId: "merged-user", action: "send", calls: [{ tool: "t3_thread_send", args: { ...mergedArgs, message: "顺便开交接" } }] },
-    { threadId: "merged-user", handoff: { sourceEnvironmentId: "e1", sourceThreadId: "merged-user" } },
+    { threadId: "merged-user", action: "handoff", handoff: { sourceEnvironmentId: "e1", sourceThreadId: "user" } },
     { threadId: "healthy", calls: [send] }, { threadId: "managed", calls: [send] },
     { calls: [{ tool: "watch_pull_request", args }] }, { calls: [{ ...send, args: { ...args, environmentId: "other" } }] },
   ]) assert.throws(() => check(patch), /maintenance/);
 });
 
 test("维护恢复与已合并结案在写入前复核状态未变化", async () => {
-  const { refreshRecovery, recoveryMessage, deviceCheckMessage } = await import("./patrol-round.mjs");
+  const { refreshRecovery, recoveryMessage, deviceCheckMessage, finishMessage } = await import("./patrol-round.mjs");
   const s = snap();
   const at = Date.now() - 7200000;
   const item = { id: "u", status: "running", fault: "stalled-queued", faultRunId: "active", lastActivityAt: at, queuedRunId: "receipt" };
-  const mergedItem = { id: "m", status: "completed", mergedCloseout: true, latestRunId: "run-7" };
+  const mergedItem = { id: "m", status: "completed", mergedIdle: true, latestRunId: "run-7" };
   s.environments[0].maintenance = [item, mergedItem];
   const d = { environmentId: "e1", threadId: "u", calls: [{ tool: "t3_thread_interrupt" }] };
   const thread = { status: "running", activeRunId: "active", latestRunId: "active" };
@@ -198,13 +218,16 @@ test("维护恢复与已合并结案在写入前复核状态未变化", async ()
   queue = [{ queuedRunId: "receipt" }];
   items[0].updatedAt = new Date().toISOString();
   await assert.rejects(refreshRecovery(s, d, read), /证据已变化/);
-  // mergedCloseout：空闲且 latestRunId 未变时放行，线程重跑或换 run 时拦截。
+  // mergedIdle/openPrIdle：空闲且 latestRunId 未变时放行，线程重跑或换 run 时拦截。
   const md = { environmentId: "e1", threadId: "m", calls: [{ tool: "t3_thread_organize", args: { action: "settle" } }] };
   const mdSend = { environmentId: "e1", threadId: "m", calls: [{ tool: "t3_thread_send", args: { message: deviceCheckMessage } }] };
+  const mdFinish = { environmentId: "e1", threadId: "m", calls: [{ tool: "t3_thread_send", args: { message: finishMessage } }] };
   await refreshRecovery(s, md, read);
   await refreshRecovery(s, mdSend, read);
+  await refreshRecovery(s, mdFinish, read);
   mergedThread = { status: "running", latestRunId: "run-7" };
   await assert.rejects(refreshRecovery(s, md, read), /已有新活动/);
+  await assert.rejects(refreshRecovery(s, mdFinish, read), /已有新活动/);
   mergedThread = { status: "completed", latestRunId: "run-8" };
   await assert.rejects(refreshRecovery(s, mdSend, read), /已有新活动/);
 });

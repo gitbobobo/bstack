@@ -271,7 +271,7 @@ export async function deviceCheckOf(threadId, environmentId, { localEnvironmentI
   return deviceCheckFromActivity(tailItems ?? [], { readToTail, threadId });
 }
 
-export async function threadEvidence(spec, { items = 30, chars = 1500, after = null, queue = false, devices = false, localEnvironmentId = null } = {}) {
+export async function threadEvidence(spec, { items = 30, chars = 1500, messageChars = null, after = null, queue = false, devices = false, localEnvironmentId = null } = {}) {
   const [threadId, environmentId] = splitAt(spec);
   const scope = environmentId ? { environmentId } : {};
   try {
@@ -282,7 +282,8 @@ export async function threadEvidence(spec, { items = 30, chars = 1500, after = n
     const got = [];
     const rawActivity = [];
     let readToTail = false;
-    const activityChars = devices ? Math.max(chars, 4000) : chars;
+    const msgChars = messageChars ?? Math.max(chars, 4000);
+    const activityChars = Math.max(devices ? 4000 : chars, msgChars);
     for (let guard = 0; guard < 10; guard++) {
       const r = await call("t3_thread_read", { threadId, view: "activity", afterPosition: start, limit: 50, maxCharsPerItem: activityChars, ...scope });
       rawActivity.push(...r.items);
@@ -322,7 +323,7 @@ export async function threadEvidence(spec, { items = 30, chars = 1500, after = n
         type: i.type,
         ...(i.title ? { title: i.title } : {}),
         ...(i.type === "user_message" ? { from: i.createdBy === "user" ? "用户" : "注入", messageId: i.messageId } : {}),
-        text: clip(i.text, chars),
+        text: clip(i.text, i.type === "assistant_message" || i.type === "user_message" ? msgChars : chars),
       })),
     };
   } catch (e) {

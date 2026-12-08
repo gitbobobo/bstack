@@ -409,34 +409,50 @@ async function snapshotEnv(env, ctx) {
       return { ...t, ...fault };
     }
     const naming = renameOf(t.title, (t.pullRequests ?? []).filter((p) => p.source === "created").map((p) => `${p.repository}#${p.number}:${p.state}`));
-    const maybeMerged = !LIVE.has(t.status) && (
-      ((t.pullRequestCount ?? 0) > 0 && (t.openPullRequestCount ?? 0) === 0)
-      || ((t.pullRequests ?? []).some((p) => p.state === "merged") && !(t.pullRequests ?? []).some((p) => p.state === "open"))
+    const maybePrCheck = !LIVE.has(t.status) && (
+      (t.pullRequestCount ?? 0) > 0
+      || (t.pullRequests ?? []).some((p) => p.state === "merged" || p.state === "open")
     );
     const [health, idle, livePrsResp] = await Promise.all([
       inspectMaintenance(t, scope, ctx.cfg.thresholds, now),
       idleStateOf(scope, t, ctx),
-      maybeMerged ? call("list_thread_pull_requests", { threadId: t.threadId, ...scope }).catch(() => null) : null,
+      maybePrCheck ? call("list_thread_pull_requests", { threadId: t.threadId, ...scope }).catch(() => null) : null,
     ]);
     const prList = livePrsResp?.pullRequests?.length ? livePrsResp.pullRequests : (t.pullRequests ?? []);
+    const openPrs = prList.filter((p) => p.state === "open");
     const mergedPrs = prList.filter((p) => p.state === "merged").map((p) => `${p.repository}#${p.number}:merged`);
-    const mergedCloseout = Boolean(!LIVE.has(t.status) && !prList.some((p) => p.state === "open") && mergedPrs.length);
-    const hold = ctx.state.threads[threadKey(env.environmentId, t.threadId)] ?? null;
-    const sinceMs = ctx.round.full ? null : (Date.parse(ctx.round.since ?? "") || null);
-    const updatedMs = Date.parse(t.updatedAt ?? "") || 0;
-    const heldMerged = Boolean(
-      mergedCloseout && !health.fault && !naming.needsRename && !health.error
-      && hold?.recheckAt && Date.parse(hold.recheckAt) > now
-      && sinceMs !== null && updatedMs <= sinceMs,
+    const mergedIdle = Boolean(!LIVE.has(t.status) && !openPrs.length && mergedPrs.length);
+    const maintPrHealth = !LIVE.has(t.status) && openPrs.length
+      ? (await pool(openPrs, ctx.conc, async (p) => {
+          const tag = `${p.repository}#${p.number}:${p.state}${p.watching === false ? "(unwatched)" : ""}`;
+          const live = await prLiveOf(tag, p.url);
+          if (!live || live.unavailable) return null;
+          return {
+            repo: live.repo, pr: `#${live.num}`, host: live.host, head: live.head, headAt: live.headAt,
+            headReview: live.headReview, reviewsOnHead: live.reviewsOnHead, checks: live.checks,
+            lastCommentAt: live.lastCommentAt, lastCommentBy: live.lastCommentBy, latestAt: live.latestAt,
+            failChecks: live.failChecks, pendingChecks: live.pendingChecks, mergeable: live.mergeable ?? null,
+          };
+        })).filter(Boolean)
+      : [];
+    const openPrIdle = Boolean(
+      !LIVE.has(t.status) && openPrs.length && maintPrHealth.length === openPrs.length
+      && maintPrHealth.every((h) => !(h.failChecks?.length) && !(h.pendingChecks?.length) && ((h.checks?.length ?? 0) > 0 || (h.reviewsOnHead?.length ?? 0) > 0)),
     );
+    const openPrTags = openPrs.map((p) => `${p.repository}#${p.number}:${p.state}${p.watching === false ? "(unwatched)" : ""}`);
+    const pendingHandoff = ctx.state.pendingHandoffs.find((h) => h.sourceEnvironmentId === env.environmentId && h.sourceThreadId === t.threadId) ?? null;
+    const hold = ctx.state.threads[threadKey(env.environmentId, t.threadId)] ?? null;
     const item = {
       id: t.threadId, title: clip(t.title, 80), link: t.link, status: t.status, scope: "maintenance",
       ...(t.latestRunId ? { latestRunId: t.latestRunId } : {}),
-      ...(mergedCloseout ? { mergedCloseout: true, prs: mergedPrs } : {}),
+      ...(mergedIdle ? { mergedIdle: true, prs: mergedPrs } : {}),
+      ...(openPrIdle ? { openPrIdle: true, prs: openPrTags, prHealth: maintPrHealth } : {}),
+      ...(pendingHandoff ? { pendingHandoff } : {}),
       ...(hold ? { hold } : {}),
+      ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
       ...naming, ...health,
     };
-    if (health.fault || naming.needsRename || health.error || (mergedCloseout && !heldMerged)) maintenance.push(item);
+    if (health.fault || naming.needsRename || health.error || mergedIdle || openPrIdle || pendingHandoff) maintenance.push(item);
     patrolExcluded.push({ id: item.id, title: item.title, link: item.link, reason: "无派出或交接目标台账" });
     idleStates.set(t.threadId, idle);
     return null;
@@ -529,7 +545,39 @@ async function snapshotEnv(env, ctx) {
 }
 
 function finalizeEnv(raw, ctx, { targetBySource, envCapacityById }) {
-  const { env, now, top, owned, enriched, occupying, capacity, projects, patrolExcluded, maintenance } = raw;
+  const { env, now, top, owned, enriched, occupying, capacity, projects, patrolExcluded, maintenance: rawMaintenance } = raw;
+  const sinceMs = ctx.round.full ? null : (Date.parse(ctx.round.since ?? "") || null);
+  const attachHandoff = (item, key) => {
+    const pendingHandoff = item.pendingHandoff ?? ctx.state.pendingHandoffs.find((h) => h.sourceEnvironmentId === env.environmentId && h.sourceThreadId === item.id);
+    const handoffTarget = pendingHandoff ? targetBySource.get(key) ?? null : null;
+    let handoffTargetPoolReady = false;
+    if (pendingHandoff && !pendingHandoff.launchedThreadLink && !pendingHandoff.launch && !pendingHandoff.needsUser) {
+      const targetCap = envCapacityById.get(pendingHandoff.targetEnvironmentId);
+      const repoKey = Object.keys(targetCap?.freeByRepo ?? {}).find((k) => k.toLowerCase() === String(pendingHandoff.canonicalKey ?? "").toLowerCase());
+      handoffTargetPoolReady = Boolean(targetCap && !(targetCap.blocked?.length) && repoKey && targetCap.freeByRepo[repoKey] > 0);
+    }
+    return { pendingHandoff, handoffTarget, handoffTargetPoolReady };
+  };
+  const maintenance = [];
+  for (const m of rawMaintenance) {
+    const key = threadKey(env.environmentId, m.id);
+    const { pendingHandoff, handoffTarget, handoffTargetPoolReady } = attachHandoff(m, key);
+    const updatedMs = Date.parse(m.updatedAt ?? "") || 0;
+    const handoffWake = Boolean(handoffTarget?.hasWorkActivity || handoffTargetPoolReady || pendingHandoff?.needsUser);
+    const heldMerged = Boolean(
+      (m.mergedIdle || m.openPrIdle || pendingHandoff) && !m.fault && !m.needsRename && !m.error && !handoffWake
+      && m.hold?.recheckAt && Date.parse(m.hold.recheckAt) > now
+      && sinceMs !== null && updatedMs <= sinceMs,
+    );
+    if (heldMerged) continue;
+    const { updatedAt: _u, ...rest } = m;
+    maintenance.push({
+      ...rest,
+      ...(pendingHandoff ? { pendingHandoff } : {}),
+      ...(handoffTarget ? { handoffTarget } : {}),
+      ...(handoffTargetPoolReady ? { handoffTargetPoolReady } : {}),
+    });
+  }
   const prevUsed = ctx.state.lastRound?.occupancy?.[env.environmentId];
   const deviceFreed = Number.isInteger(prevUsed) && capacity.used < prevUsed;
   const active = occupying.length;
@@ -538,14 +586,7 @@ function finalizeEnv(raw, ctx, { targetBySource, envCapacityById }) {
     .filter((x) => !isDelegatedTask(x.task, x.hasWorktree))
     .map((x) => {
       const key = threadKey(env.environmentId, x.id);
-      const pendingHandoff = ctx.state.pendingHandoffs.find((h) => h.sourceEnvironmentId === env.environmentId && h.sourceThreadId === x.id);
-      const handoffTarget = pendingHandoff ? targetBySource.get(key) ?? null : null;
-      let handoffTargetPoolReady = false;
-      if (pendingHandoff && !pendingHandoff.launchedThreadLink && !pendingHandoff.launch && !pendingHandoff.needsUser) {
-        const targetCap = envCapacityById.get(pendingHandoff.targetEnvironmentId);
-        const repoKey = Object.keys(targetCap?.freeByRepo ?? {}).find((k) => k.toLowerCase() === String(pendingHandoff.canonicalKey ?? "").toLowerCase());
-        handoffTargetPoolReady = Boolean(targetCap && !(targetCap.blocked?.length) && repoKey && targetCap.freeByRepo[repoKey] > 0);
-      }
+      const { pendingHandoff, handoffTarget, handoffTargetPoolReady } = attachHandoff(x, key);
       const candidate = {
         ...x,
         ...(pendingHandoff ? { pendingHandoff } : {}),

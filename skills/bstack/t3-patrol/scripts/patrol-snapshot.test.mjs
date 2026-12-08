@@ -205,7 +205,7 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
     assert.equal(e.maintenance.find((x) => x.id === "impl0").queuedRunId, "queued-1");
     assert.equal(e.maintenance.find((x) => x.id === "impl3").fault, "failed");
     assert.equal(e.maintenance.find((x) => x.id === "background").needsRename, true);
-    assert.equal(e.maintenance.find((x) => x.id === "merged").mergedCloseout, true);
+    assert.equal(e.maintenance.find((x) => x.id === "merged").mergedIdle, true);
     assert.deepEqual(e.maintenance.find((x) => x.id === "merged").prs, ["owner/heavy#11:merged"]);
     for (const key of ["candidates", "needsWatchThreads", "convergenceAuditThreads"]) {
       assert.ok(!e[key].some((x) => protectedIds.includes(x.id)), key);
@@ -231,9 +231,26 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
     const e = JSON.parse(stdout).environments[0];
     const mc = e.maintenance.find((x) => x.id === "merged-counted");
     assert.ok(mc, "全量轮照常复核已合并待结案的自建线程");
-    assert.equal(mc.mergedCloseout, true);
+    assert.equal(mc.mergedIdle, true);
     assert.equal(mc.latestRunId, "run-7");
     assert.deepEqual(mc.prs, ["owner/heavy#846:merged"]);
+  }
+  // 维护线程在 pendingHandoffs 中且带 needsUser 时，即使处于 hold.recheckAt 窗口内也会唤醒并附带 pendingHandoff。
+  writeFileSync(stateFile, JSON.stringify({
+    lastRound: { snapshotAt: now, lastFullAt: now, handoffQueueVersion: 1 },
+    pendingHandoffs: [{
+      sourceEnvironmentId: "mini", sourceThreadId: "merged-counted", sourceLink: "[x](t3-thread://v2/mini/merged-counted)",
+      targetEnvironmentId: "other", canonicalKey: "owner/heavy", task: "下一站 Android", handoffRef: "pos 1",
+      waitingSince: oldAt, blocker: "待确认", needsUser: "确认目标设备",
+    }],
+    threads: { "mini/merged-counted": { kind: "none", action: "none", recheckAt: new Date(Date.now() + 3600000).toISOString() } },
+  }));
+  {
+    const { stdout } = await exec(process.execPath, [script, "--self", "self"], { env, timeout: 15000 });
+    const e = JSON.parse(stdout).environments[0];
+    const mc = e.maintenance.find((x) => x.id === "merged-counted");
+    assert.ok(mc, "维护线程带 needsUser 待交接时应跳过 hold 压制唤醒");
+    assert.equal(mc.pendingHandoff?.sourceThreadId, "merged-counted");
   }
   assert.deepEqual(errors, []);
 });

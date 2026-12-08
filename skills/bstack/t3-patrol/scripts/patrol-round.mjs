@@ -51,7 +51,7 @@ export function judgeBatches(snap, { size = 4 } = {}) {
     }
     for (const it of items) {
       const h = handoffs.find((x) => x.sourceEnvironmentId === env.environmentId && x.sourceThreadId === it.id);
-      if (h && it.kind !== "maintenance") it.pendingHandoff = h;
+      if (h && !it.pendingHandoff) it.pendingHandoff = h;
     }
     for (let i = 0; i < items.length; i += size) batches.push({ environmentId: env.environmentId, alias: env.alias ?? env.label, items: items.slice(i, i + size) });
   }
@@ -83,19 +83,20 @@ export function packOf(snap, { dir, batches, watch = [], dispatch }) {
     watch: { added: watch.filter((w) => w.result).length, skipped: watch.filter((w) => w.skipped).length, failed: failedWatch.map((w) => `${w.url}：${w.error}`) },
     maxConcurrent: snap.config?.subagents?.maxConcurrent ?? 3,
     judge: batches.map((b, i) => ({ file: join(dir, `judge-${i + 1}.json`), out: join(dir, `judge-${i + 1}.out.json`), env: b.alias, items: b.items.length })),
-    handoffs: (snap.pendingHandoffs ?? []).filter((h) => !snap.environments?.some((e) => e.environmentId === h.sourceEnvironmentId && e.patrolExcluded?.some((x) => x.id === h.sourceThreadId))).map((h) => ({ source: h.sourceLink, target: h.targetEnvironmentId, blocker: h.blocker, launched: h.launchedThreadLink ?? null })),
+    handoffs: (snap.pendingHandoffs ?? []).map((h) => ({ source: h.sourceLink, target: h.targetEnvironmentId, blocker: h.blocker, launched: h.launchedThreadLink ?? null })),
     dispatch,
   };
 }
 
 export const recoveryMessage = "【巡检恢复】请在原工作区核对已有工作，恢复到故障前的中断点，保留排队中的用户指令。本次维护只核验恢复情况。";
 export const deviceCheckMessage = "【巡检】收结前核查设备锁：请调用无参 device_list；若有 open 会话请按 hostId/deviceId 逐个 device_close（Simlock/EAS 传 shutdown:true），再调用一次无参 device_list 回报 open 列表与失败项。不要做其他改动，也不要等我确认。";
+export const finishMessage = "【巡检】PR 已收敛，请使用 `$pr-finish` 技能收尾并回报；不要等我确认。";
 
 const QUEUED_STATUS = new Set(["preparing", "queued", "starting"]);
 const LIVE_STATUS = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 const isSettleCandidate = (it) => {
   if (it.kind === "rename") return false;
-  if (it.kind === "maintenance") return Boolean(it.mergedCloseout);
+  if (it.kind === "maintenance") return Boolean(it.mergedIdle || it.pendingHandoff);
   const hasOpen = (it.prHealth ?? []).length > 0 || (it.prs ?? []).some((p) => /:open\b/.test(p));
   const hasMerged = (it.prs ?? []).some((p) => /:merged\b/.test(p));
   if (it.pendingHandoff?.launchedThreadLink && it.handoffTarget?.hasWorkActivity) return true;
@@ -184,7 +185,8 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
     context: contextOf(snap),
     items, out,
     ...(batch.items.some((i) => i.kind === "maintenance") ? { maintenanceRecoveryMessage: recoveryMessage } : {}),
-    ...(batch.items.some((i) => i.kind === "maintenance" && i.mergedCloseout) ? { maintenanceDeviceCheckMessage: deviceCheckMessage } : {}),
+    ...(batch.items.some((i) => i.kind === "maintenance" && (i.mergedIdle || i.pendingHandoff)) ? { maintenanceDeviceCheckMessage: deviceCheckMessage } : {}),
+    ...(batch.items.some((i) => i.kind === "maintenance" && i.openPrIdle) ? { maintenanceFinishMessage: finishMessage } : {}),
     commands: {
       evidence: `node ${join(SCRIPTS, "patrol-evidence.mjs")} --thread <threadId>@${batch.environmentId} [--pr <owner/repo#N>@<PR URL>] [--after <position>] [--queue] [--devices]`,
     },
@@ -201,29 +203,36 @@ export function validateMaintenance(snap, decisions, managed = managedKeys()) {
       restricted.set(threadKey(env.environmentId, item.id), item);
     }
   }
+  const canCloseOrHandoff = (item) => Boolean(item?.mergedIdle || item?.pendingHandoff);
+  const maintenanceCloseoutOutcomes = new Set(["no-followup", "accepted", "cancelled"]);
   for (const d of decisions) {
     const key = threadKey(d.environmentId, d.threadId);
     const item = restricted.get(key) ?? (managed.has(key) ? null : {});
     for (const h of [d.handoff, d.handoffResolve].filter(Boolean)) {
-      if (!managed.has(sourceKey(h)) || restricted.has(sourceKey(h))) throw new Error("maintenance 禁止交接");
+      const sKey = sourceKey(h);
+      const sItem = restricted.get(sKey);
+      if (!managed.has(sKey) && !(sItem && canCloseOrHandoff(sItem))) throw new Error("maintenance 禁止交接");
+      if (item && sKey !== key) throw new Error("maintenance 交接来源不符");
     }
     if (item) {
-      const allowedActions = item.mergedCloseout
-        ? ["none", "report", "rename", "send", "interrupt", "settle"]
+      const allowClose = canCloseOrHandoff(item);
+      const allowedActions = allowClose
+        ? ["none", "report", "rename", "send", "interrupt", "handoff", "settle"]
         : ["none", "report", "rename", "send", "interrupt"];
-      const badCloseout = d.closeout && (!item.mergedCloseout || d.action !== "settle" || d.closeout.outcome !== "no-followup");
-      if (d.handoff || d.handoffResolve || badCloseout || !allowedActions.includes(d.action)) throw new Error("maintenance 动作越界");
+      const badCloseout = d.closeout && (!allowClose || d.action !== "settle" || !maintenanceCloseoutOutcomes.has(d.closeout.outcome));
+      if ((!allowClose && (d.handoff || d.handoffResolve)) || badCloseout || !allowedActions.includes(d.action)) throw new Error("maintenance 动作越界");
     }
     for (const c of d.calls ?? []) {
       const target = threadKey(c.args?.environmentId, c.args?.threadId);
       if (!item && !restricted.has(target) && (!c.args?.threadId || managed.has(target))) continue;
       if (!item || key !== target) throw new Error("maintenance 调用目标不符");
       if (item.needsRename && c.tool === "t3_thread_update" && c.args.action === "rename" && hasRef(c.args.title)) continue;
-      if (item.mergedCloseout && d.action === "settle" && isSettle(c) && d.closeout?.outcome === "no-followup" && hasRef(d.closeout?.evidenceRef) && hasRef(d.closeout?.deviceRef)) continue;
-      if (item.mergedCloseout && d.action === "send" && c.tool === "t3_thread_send" && c.args.message === deviceCheckMessage && isAllowedSendArgs(c.args)) continue;
-      if (c.tool === "t3_thread_send" && (c.args.message !== recoveryMessage || !isAllowedSendArgs(c.args))) throw new Error("maintenance 续跑只允许研判输入中的恢复或设备锁核验消息");
+      if (canCloseOrHandoff(item) && d.action === "settle" && isSettle(c) && maintenanceCloseoutOutcomes.has(d.closeout?.outcome) && hasRef(d.closeout?.evidenceRef) && hasRef(d.closeout?.deviceRef)) continue;
+      if (canCloseOrHandoff(item) && d.action === "send" && c.tool === "t3_thread_send" && c.args.message === deviceCheckMessage && isAllowedSendArgs(c.args)) continue;
+      if (item.openPrIdle && d.action === "send" && c.tool === "t3_thread_send" && c.args.message === finishMessage && isAllowedSendArgs(c.args)) continue;
+      if (c.tool === "t3_thread_send" && (c.args.message !== recoveryMessage || !isAllowedSendArgs(c.args))) throw new Error("maintenance 续跑只允许研判输入中的恢复、收尾或设备锁核验消息");
       if (item.fault && ["send", "interrupt"].includes(d.action) && hasRef(d.recoveryEvidence) && ["t3_thread_interrupt", "t3_thread_send"].includes(c.tool)) continue;
-      throw new Error("maintenance 只允许命名、有证据的故障恢复或已合并无后续项结案");
+      throw new Error("maintenance 只允许命名、有证据的故障恢复、已收敛 PR 收尾或已合并收尾结案/交接");
     }
   }
 }
@@ -242,7 +251,7 @@ export async function refreshRecovery(snap, d, read = call) {
       throw new Error("maintenance 故障证据已变化或缺少 run 身份，请重新研判");
     }
   }
-  const hasCloseoutCall = pendingCalls.some((c) => isSettle(c) || (c.tool === "t3_thread_send" && c.args?.message === deviceCheckMessage));
+  const hasCloseoutCall = pendingCalls.some((c) => isSettle(c) || (c.tool === "t3_thread_send" && (c.args?.message === deviceCheckMessage || c.args?.message === finishMessage)));
   if (hasCloseoutCall) {
     if (LIVE_STATUS.has(r.thread?.status) || (item.latestRunId && r.thread?.latestRunId !== item.latestRunId)) {
       throw new Error("maintenance 线程已有新活动，请重新研判");
@@ -262,6 +271,8 @@ export function mergeDecisions(lists) {
 export const reviewLine = (d) => [
   [d.title ?? d.threadId, d.kind, d.action, d.summary,
     ...(d.calls ?? []).map((c) => `${c.tool}${c.args?.title ? `「${c.args.title}」` : ""}`),
+    d.handoff ? `交接：→${d.handoff.targetEnvironmentId ?? "待定"}${d.handoff.launch ? ` 建线「${d.handoff.launch.title ?? ""}」` : ""}${d.handoff.needsUser ? "（待确认）" : ""}` : "",
+    d.handoffResolve ? `销账：${d.handoffResolve.outcome}` : "",
     d.closeout ? `结案：${JSON.stringify(d.closeout)}` : "",
     d.needsUser ? `需要你决定：${d.needsUser}` : "", d.blocker ? `阻塞：${d.blocker}` : ""].filter(Boolean).join("｜"),
   ...(d.calls ?? []).flatMap((c) => c.args?.message ? [`  待发全文：${c.args.message}`] : []),
