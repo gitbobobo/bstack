@@ -92,12 +92,6 @@ PR 收尾：整合目标分支、合并、分流遗留，再关闭关联问题�
 
 ## 服务技能
 
-### fast-ship
-
-通过 Fast Ship REST API 创建、更新与查询 Issue。[SKILL.md](skills/services/fast-ship/SKILL.md)
-
-来源：[gitbobobo/fast_ship](https://github.com/gitbobobo/fast_ship/tree/main/skills/fast-ship)
-
 ### html-preview
 
 通过 HTML Preview REST API 上传、管理 HTML/ZIP 预览页。[SKILL.md](skills/services/html-preview/SKILL.md)

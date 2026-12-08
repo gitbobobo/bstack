@@ -1,4 +1,4 @@
-// Fast Ship 问题来源：经 fast-ship 技能自带的 fast-ship-api.mjs 调用，API Key 不经本进程。
+// Fast Ship 问题来源：经自带的 fast-ship-api.mjs 调用，API Key 不经本进程。
 // api(method, path, body?) 返回解析后的响应 envelope；测试注入假实现。
 
 import { spawnSync } from "node:child_process";
@@ -217,12 +217,10 @@ export function release(api, { id, to }) {
   return { id, ref: issue.reference, status: to, released: true };
 }
 
-// Fast Ship「启动线程」生成的附加块，fast-ship 技能据此按项目/问题 ID 处理。
+// Fast Ship「启动线程」生成的附加块，子线程经 Fast Ship MCP 按项目/问题 ID 处理。
 export function sourceBlock({ projectId, id, reason }) {
   const lines = [
-    "以下信息由 Fast Ship 附加。请使用 fast-ship 技能查询并处理该问题。",
-    "若当前环境未安装 fast-ship 技能，先征得用户同意，再执行：",
-    "`npx skills add https://github.com/gitbobobo/fast_ship --skill fast-ship`",
+    "以下信息由 Fast Ship 附加。请使用 Fast Ship MCP 查询并处理该问题。",
     `项目ID：${projectId}`,
     `问题ID：${id}`,
     ...(reason ? String(reason).trim().split(/\r?\n/).map((l, i) => (i ? l : `推荐理由：${l}`)) : []),

@@ -7,7 +7,7 @@
 //
 // 模板查找顺序：~/.config/bstack/templates/<名>.md，再到 references/templates/<名>.md；正文里的 {{source_block}} 换成来源附加块。
 // 台账在 ~/.config/bstack/state/t3-dispatch.jsonl，只在本机（state/ 不进配置仓库）。
-// FAST_SHIP_API 可改 fast-ship-api.mjs 的路径（测试用），缺省取同级安装的 fast-ship 技能。
+// FAST_SHIP_API 可改 fast-ship-api.mjs 的路径（测试用），缺省取自带的 sources/fast-ship-api.mjs。
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -85,8 +85,8 @@ export function renderMessage(template, block) {
 }
 
 function defaultApi(env) {
-  const script = env.FAST_SHIP_API || join(dirname(SKILL_DIR), "fast-ship", "scripts", "fast-ship-api.mjs");
-  if (!existsSync(script)) throw new Error(`找不到 ${script}（先安装 fast-ship 技能）`);
+  const script = env.FAST_SHIP_API || join(SKILL_DIR, "scripts", "sources", "fast-ship-api.mjs");
+  if (!existsSync(script)) throw new Error(`找不到 ${script}`);
   return fastShip.cliApi(script);
 }
 

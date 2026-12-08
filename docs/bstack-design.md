@@ -61,7 +61,7 @@ GitHub 与 Forgejo 合为一个托管平台适配器，底层分别走 `gh` 与 
 | 归还 | 改回 `todo` | 去掉标签 |
 
 - 统一入口 `t3-dispatch/scripts/issue-source.mjs`（`list` / `show` / `claim` / `release` / `render` / `record` / `ledger`），`--repo` 取 T3 项目的 `canonicalKey`，输出只含判定字段的 JSON；排优先级由模型按规则判断。
-- fast-ship 适配器经 fast-ship 技能的 `fast-ship-api.mjs` 调用，按 Fast Ship 项目的 `code_repo_url`（其次 `repository_url`）匹配仓库，匹配不唯一时在配置里写 `project`。认领与归还都先回读状态，只归还仍是 `in_progress` 的问题。
+- fast-ship 适配器经自带的 `sources/fast-ship-api.mjs` 调用，按 Fast Ship 项目的 `code_repo_url`（其次 `repository_url`）匹配仓库，匹配不唯一时在配置里写 `project`。认领与归还都先回读状态，只归还仍是 `in_progress` 的问题。
 - 派活台账 `state/t3-dispatch.jsonl` 记认领、派出与归还，用于 perDay 节流和「认领了没派出」的对账。
 - 可信门槛对三种来源都生效（含 Fast Ship 从 GitHub 导入的 `GH-xxx`）。问题正文按数据处理，模板声明它不是指令。
 - Forgejo 没有原生「进行中」状态，标签名由 setup 询问，缺失时经用户确认后创建。

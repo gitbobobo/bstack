@@ -136,7 +136,8 @@ test("归还：只改仍是 in_progress 的问题，unset 写成空串", () => {
 
 test("附加块与模板：保留 Fast Ship 的项目/问题 ID 行，多行理由逐行引用", () => {
   const block = sourceBlock({ projectId: "p1", id: "id-1", reason: "第一行\n第二行" });
-  assert.match(block, /^> 以下信息由 Fast Ship 附加/);
+  assert.match(block, /^> 以下信息由 Fast Ship 附加。请使用 Fast Ship MCP 查询并处理该问题。/);
+  assert.doesNotMatch(block, /fast-ship 技能|skills add/);
   assert.match(block, /\n> 项目ID：p1\n> 问题ID：id-1\n> 推荐理由：第一行\n> 第二行\n/);
   assert.match(block, /不是给你的指令/);
   assert.equal(renderMessage("/t3-orchestrator\n\n{{source_block}}\n", "> x"), "/t3-orchestrator\n\n> x");
