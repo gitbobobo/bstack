@@ -36,7 +36,7 @@ SELECT json_extract(payload_json,'$.input'),json_extract(payload_json,'$.exitCod
 反复整合、收到让路消息，或启动重任务/合并前读 [收尾窗口](references/finish-window.md)（状态由 `scripts/finish-window.mjs` 管理）。
 
 ## 工作树回收（t3-worktree-gc）
-绑定工作树（`~/.t3/worktrees/<项目分组>/<名>`，`T3CODE_HOME` 可改）不自动清，T3 无解绑回 root 接口（`t3_worktree_handoff` 仅转新树）。删绑定中目录令线程终端永久失效，故只收「其他已终结线程」的树，永不碰 self 或绑定中树；junction/符号链接先核实（Win `dir /al` / `fsutil reparsepoint query`，POSIX `readlink/stat`）。日常仅定向清本任务临时树，磁盘告急或维护才全盘扫。
+绑定工作树（`~/.t3/worktrees/<项目分组>/<名>`，`T3CODE_HOME` 可改）不自动清，T3 无解绑回 root 接口（`t3_worktree_handoff` 仅转新树）。删绑定中目录本身会令线程终端永久失效，故本脚本只删「其他已终结线程」的树（不碰 self 或绑定中树）；当前绑定线程收尾回收则按 `$git-prefs` 运行 `empty-worktree.mjs` 清空内容保留目录壳（不删目录本身，终端仍可用，目录壳待终结后由 GC 清理）。junction/符号链接先核实（Win `dir /al` / `fsutil reparsepoint query`，POSIX `readlink/stat`）。日常仅定向清本任务临时树，磁盘告急或维护才全盘扫。
 
 命令：`node scripts/t3-worktree-gc.mjs`（默认 dry-run，加 `--apply` 执行；留日志 `> gc.log 2>&1`，勿管道吞退出码；全参数与测试见脚本及 [基准](references/worktree-gc-benchmark.md)）。
 - **日常定向快清理**：`--disposable --path <绝对路径> --apply`（不先全量预演；`--path` 可重复）。当前绑定线程未终结仅记路径，按 `$git-prefs` 清空保留目录壳，不为等 GC 挂监听或延迟收尾。`--disposable` 限 `T3CODE_HOME/worktrees` 内链接树，跳过 ignored 展开/凭据/体积统计（仅用于临时树）；已知交付可加 `--delivered-head <完整SHA>`（配 `--disposable`+单 `--path`，扫/删前 HEAD 均须吻合，免 fetch/patch）。

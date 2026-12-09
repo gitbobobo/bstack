@@ -10,7 +10,7 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 
 ## 关联与分流
 - 合并/收尾缺 PR 关联→核原任务与汇报 URL/仓/归属，加 `link_pull_request` 再核收尾（标题 PR 号仅线索；证据不足留线）。
-- 对照 `$pr-finish` 与原任务/issue（审查唤醒不代交接；留目录壳仍算已回收）：必交入队；仅剩发布走 [权限边界](../SKILL.md#权限边界)；独立建议交 t3-dispatch；写明且无后续段即无交接；未区分/未写→令来源补必交提示词/依据/目标设备（否则「无后续段」），本轮不 settle。
+- 对照 `$pr-finish` 与原任务/issue（审查唤醒不代交接）：必交入队；仅剩发布走 [权限边界](../SKILL.md#权限边界)；独立建议交 t3-dispatch；写明且无后续段即无交接；未区分/未写→令来源补必交提示词/依据/目标设备（否则「无后续段」），本轮不 settle。
 
 ## 有提示词时
 1. **目标环境**：有设备名直用；仅技术栈查仓文档；均无留来源。不确定不交接不 settle，需辨认写 needsUser。
@@ -20,6 +20,7 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 ## 结案门槛
 `t3_thread_organize(action:"settle")` 必填 `closeout:{outcome,evidenceRef,deviceRef}`（缺项留线）：
 - `no-followup`：原任务与交付回执证无必交段；`accepted`：后续段实际接手活动（在队同写 `handoffResolve`）；`cancelled`/`release-deferred`：撤销或「发布择时」回报（在队 `handoffResolve` 用 cancelled 同证据）；`deviceRef`：下节核实，与交接互不替代。
+- **绑定工作树**：有绑定工作树须先按 `$git-prefs` 运行 `empty-worktree.mjs` 清空留壳并删本地分支（留目录壳即算已回收；「保留工作树待 GC」不算已回收）。未留壳时发 `action:"send"` 令来源线清空留壳并顺带核设备锁（维护线原样发 `maintenanceCleanupMessage`），不改 `none` 干等。
 
 ### settle 前核设备锁
 适用全待 settle 线（含无 PR/无树/已接手/旧线恢复）：

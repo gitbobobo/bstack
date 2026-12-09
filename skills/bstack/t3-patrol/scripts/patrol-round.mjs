@@ -90,6 +90,7 @@ export function packOf(snap, { dir, batches, watch = [], dispatch }) {
 
 export const recoveryMessage = "【巡检恢复】请在原工作区核对已有工作，恢复到故障前的中断点，保留排队中的用户指令。本次维护只核验恢复情况。";
 export const deviceCheckMessage = "【巡检】收结前核查设备锁：请调用无参 device_list；若有 open 会话请按 hostId/deviceId 逐个 device_close（Simlock/EAS 传 shutdown:true），再调用一次无参 device_list 回报 open 列表与失败项。不要做其他改动，也不要等我确认。";
+export const cleanupMessage = "【巡检】收结前回收当前工作树：请核对工作区干净且改动均已合入目标分支，再按 `$git-prefs`「删除当前工作树」在当前链接树根目录运行 `empty-worktree.mjs` 清空留壳并删本地分支；顺带调用无参 device_list 核查设备锁（有 open 会话则逐个 device_close，Simlock/EAS 传 shutdown:true，再 device_list 回报），完成后回报结果。不要做其他改动，也不要等我确认。";
 export const finishMessage = "【巡检】PR 已收敛，请使用 `$pr-finish` 技能收尾并回报；不要等我确认。";
 
 const QUEUED_STATUS = new Set(["preparing", "queued", "starting"]);
@@ -185,7 +186,7 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
     context: contextOf(snap),
     items, out,
     ...(batch.items.some((i) => i.kind === "maintenance") ? { maintenanceRecoveryMessage: recoveryMessage } : {}),
-    ...(batch.items.some((i) => i.kind === "maintenance" && (i.mergedIdle || i.pendingHandoff)) ? { maintenanceDeviceCheckMessage: deviceCheckMessage } : {}),
+    ...(batch.items.some((i) => i.kind === "maintenance" && (i.mergedIdle || i.pendingHandoff)) ? { maintenanceDeviceCheckMessage: deviceCheckMessage, maintenanceCleanupMessage: cleanupMessage } : {}),
     ...(batch.items.some((i) => i.kind === "maintenance" && i.openPrIdle) ? { maintenanceFinishMessage: finishMessage } : {}),
     commands: {
       evidence: `node ${join(SCRIPTS, "patrol-evidence.mjs")} --thread <threadId>@${batch.environmentId} [--pr <owner/repo#N>@<PR URL>] [--after <position>] [--queue] [--devices]`,
@@ -228,9 +229,9 @@ export function validateMaintenance(snap, decisions, managed = managedKeys()) {
       if (!item || key !== target) throw new Error("maintenance 调用目标不符");
       if (item.needsRename && c.tool === "t3_thread_update" && c.args.action === "rename" && hasRef(c.args.title)) continue;
       if (canCloseOrHandoff(item) && d.action === "settle" && isSettle(c) && maintenanceCloseoutOutcomes.has(d.closeout?.outcome) && hasRef(d.closeout?.evidenceRef) && hasRef(d.closeout?.deviceRef)) continue;
-      if (canCloseOrHandoff(item) && d.action === "send" && c.tool === "t3_thread_send" && c.args.message === deviceCheckMessage && isAllowedSendArgs(c.args)) continue;
+      if (canCloseOrHandoff(item) && d.action === "send" && c.tool === "t3_thread_send" && (c.args.message === deviceCheckMessage || c.args.message === cleanupMessage) && isAllowedSendArgs(c.args)) continue;
       if (item.openPrIdle && d.action === "send" && c.tool === "t3_thread_send" && c.args.message === finishMessage && isAllowedSendArgs(c.args)) continue;
-      if (c.tool === "t3_thread_send" && (c.args.message !== recoveryMessage || !isAllowedSendArgs(c.args))) throw new Error("maintenance 续跑只允许研判输入中的恢复、收尾或设备锁核验消息");
+      if (c.tool === "t3_thread_send" && (c.args.message !== recoveryMessage || !isAllowedSendArgs(c.args))) throw new Error("maintenance 续跑只允许研判输入中的恢复、收尾、工作树回收或设备锁核验消息");
       if (item.fault && ["send", "interrupt"].includes(d.action) && hasRef(d.recoveryEvidence) && ["t3_thread_interrupt", "t3_thread_send"].includes(c.tool)) continue;
       throw new Error("maintenance 只允许命名、有证据的故障恢复、已收敛 PR 收尾或已合并收尾结案/交接");
     }
@@ -251,7 +252,7 @@ export async function refreshRecovery(snap, d, read = call) {
       throw new Error("maintenance 故障证据已变化或缺少 run 身份，请重新研判");
     }
   }
-  const hasCloseoutCall = pendingCalls.some((c) => isSettle(c) || (c.tool === "t3_thread_send" && (c.args?.message === deviceCheckMessage || c.args?.message === finishMessage)));
+  const hasCloseoutCall = pendingCalls.some((c) => isSettle(c) || (c.tool === "t3_thread_send" && [deviceCheckMessage, cleanupMessage, finishMessage].includes(c.args?.message)));
   if (hasCloseoutCall) {
     if (LIVE_STATUS.has(r.thread?.status) || (item.latestRunId && r.thread?.latestRunId !== item.latestRunId)) {
       throw new Error("maintenance 线程已有新活动，请重新研判");
