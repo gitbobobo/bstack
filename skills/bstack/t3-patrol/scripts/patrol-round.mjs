@@ -60,7 +60,7 @@ export function judgeBatches(snap, { size = 4 } = {}) {
 
 const poolText = (cap) => (cap?.pools ?? []).map((p) => `${p.name} ${p.used}/${p.max}`).join("，");
 
-export function packOf(snap, { dir, batches, watch = [], dispatch }) {
+export function packOf(snap, { dir, batches, watch = [], dispatch, issueSync = null }) {
   const envs = (snap.environments ?? []).map((e) => ({
     alias: e.alias ?? e.label, environmentId: e.environmentId,
     ...(e.error ? { error: e.error } : {
@@ -81,6 +81,7 @@ export function packOf(snap, { dir, batches, watch = [], dispatch }) {
     unreachable: (snap.unreachable ?? []).map((u) => u.alias ?? u.label),
     environments: envs,
     watch: { added: watch.filter((w) => w.result).length, skipped: watch.filter((w) => w.skipped).length, failed: failedWatch.map((w) => `${w.url}：${w.error}`) },
+    ...(issueSync && (issueSync.synced?.length || issueSync.errors?.length) ? { issueSync } : {}),
     maxConcurrent: snap.config?.subagents?.maxConcurrent ?? 3,
     judge: batches.map((b, i) => ({ file: join(dir, `judge-${i + 1}.json`), out: join(dir, `judge-${i + 1}.out.json`), env: b.alias, items: b.items.length })),
     handoffs: (snap.pendingHandoffs ?? []).map((h) => ({ source: h.sourceLink, target: h.targetEnvironmentId, blocker: h.blocker, launched: h.launchedThreadLink ?? null })),
@@ -91,6 +92,7 @@ export function packOf(snap, { dir, batches, watch = [], dispatch }) {
 export const recoveryMessage = "【巡检恢复】请在原工作区核对已有工作，恢复到故障前的中断点，保留排队中的用户指令。本次维护只核验恢复情况。";
 export const deviceCheckMessage = "【巡检】收结前核查设备锁：请调用无参 device_list；若有 open 会话请按 hostId/deviceId 逐个 device_close（Simlock/EAS 传 shutdown:true），再调用一次无参 device_list 回报 open 列表与失败项。不要做其他改动，也不要等我确认。";
 export const cleanupMessage = "【巡检】收结前回收当前工作树：请核对工作区干净且改动均已合入目标分支，再按 `$git-prefs`「删除当前工作树」在当前链接树根目录运行 `empty-worktree.mjs` 清空留壳并删本地分支；顺带调用无参 device_list 核查设备锁（有 open 会话则逐个 device_close，Simlock/EAS 传 shutdown:true，再 device_list 回报），完成后回报结果。不要做其他改动，也不要等我确认。";
+export const issueCloseoutMessage = "【巡检】收结前核对来源问题状态：请确认本任务关联的来源 issue（如 Fast Ship）已按 `$pr-finish` 完成收尾——全需求已落地时补挂合并 PR、关单并将工作流状态置为已完成（done）且回读确认；若仍有必交后续段则保持进行中并说明。顺带核对当前工作树已留壳且无残留设备锁，完成后回报结果。不要做其他改动，也不要等我确认。";
 export const finishMessage = "【巡检】PR 已收敛，请使用 `$pr-finish` 技能收尾并回报；不要等我确认。";
 
 const QUEUED_STATUS = new Set(["preparing", "queued", "starting"]);
@@ -186,7 +188,7 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
     context: contextOf(snap),
     items, out,
     ...(batch.items.some((i) => i.kind === "maintenance") ? { maintenanceRecoveryMessage: recoveryMessage } : {}),
-    ...(batch.items.some((i) => i.kind === "maintenance" && (i.mergedIdle || i.pendingHandoff)) ? { maintenanceDeviceCheckMessage: deviceCheckMessage, maintenanceCleanupMessage: cleanupMessage } : {}),
+    ...(batch.items.some((i) => i.kind === "maintenance" && (i.mergedIdle || i.pendingHandoff)) ? { maintenanceDeviceCheckMessage: deviceCheckMessage, maintenanceCleanupMessage: cleanupMessage, maintenanceIssueCloseoutMessage: issueCloseoutMessage } : {}),
     ...(batch.items.some((i) => i.kind === "maintenance" && i.openPrIdle) ? { maintenanceFinishMessage: finishMessage } : {}),
     commands: {
       evidence: `node ${join(SCRIPTS, "patrol-evidence.mjs")} --thread <threadId>@${batch.environmentId} [--pr <owner/repo#N>@<PR URL>] [--after <position>] [--queue] [--devices]`,
@@ -229,9 +231,9 @@ export function validateMaintenance(snap, decisions, managed = managedKeys()) {
       if (!item || key !== target) throw new Error("maintenance 调用目标不符");
       if (item.needsRename && c.tool === "t3_thread_update" && c.args.action === "rename" && hasRef(c.args.title)) continue;
       if (canCloseOrHandoff(item) && d.action === "settle" && isSettle(c) && maintenanceCloseoutOutcomes.has(d.closeout?.outcome) && hasRef(d.closeout?.evidenceRef) && hasRef(d.closeout?.deviceRef)) continue;
-      if (canCloseOrHandoff(item) && d.action === "send" && c.tool === "t3_thread_send" && (c.args.message === deviceCheckMessage || c.args.message === cleanupMessage) && isAllowedSendArgs(c.args)) continue;
+      if (canCloseOrHandoff(item) && d.action === "send" && c.tool === "t3_thread_send" && [deviceCheckMessage, cleanupMessage, issueCloseoutMessage].includes(c.args.message) && isAllowedSendArgs(c.args)) continue;
       if (item.openPrIdle && d.action === "send" && c.tool === "t3_thread_send" && c.args.message === finishMessage && isAllowedSendArgs(c.args)) continue;
-      if (c.tool === "t3_thread_send" && (c.args.message !== recoveryMessage || !isAllowedSendArgs(c.args))) throw new Error("maintenance 续跑只允许研判输入中的恢复、收尾、工作树回收或设备锁核验消息");
+      if (c.tool === "t3_thread_send" && (c.args.message !== recoveryMessage || !isAllowedSendArgs(c.args))) throw new Error("maintenance 续跑只允许研判输入中的恢复、收尾、工作树回收、来源问题核对或设备锁核验消息");
       if (item.fault && ["send", "interrupt"].includes(d.action) && hasRef(d.recoveryEvidence) && ["t3_thread_interrupt", "t3_thread_send"].includes(c.tool)) continue;
       throw new Error("maintenance 只允许命名、有证据的故障恢复、已收敛 PR 收尾或已合并收尾结案/交接");
     }
@@ -252,7 +254,7 @@ export async function refreshRecovery(snap, d, read = call) {
       throw new Error("maintenance 故障证据已变化或缺少 run 身份，请重新研判");
     }
   }
-  const hasCloseoutCall = pendingCalls.some((c) => isSettle(c) || (c.tool === "t3_thread_send" && [deviceCheckMessage, cleanupMessage, finishMessage].includes(c.args?.message)));
+  const hasCloseoutCall = pendingCalls.some((c) => isSettle(c) || (c.tool === "t3_thread_send" && [deviceCheckMessage, cleanupMessage, issueCloseoutMessage, finishMessage].includes(c.args?.message)));
   if (hasCloseoutCall) {
     if (LIVE_STATUS.has(r.thread?.status) || (item.latestRunId && r.thread?.latestRunId !== item.latestRunId)) {
       throw new Error("maintenance 线程已有新活动，请重新研判");
@@ -328,7 +330,7 @@ async function verify(c, result) {
   }
 }
 
-export function reportOf(snap, decisions, { dispatch = null, pendingHandoffs = null } = {}) {
+export function reportOf(snap, decisions, { dispatch = null, pendingHandoffs = null, issueSync = null } = {}) {
   const lines = [`## 巡检 ${snap.generatedAt}`, "", `派活模型：${PATROL_MODEL.model}（${PATROL_MODEL.options.thinking}）｜分诊：${snap.triage?.full ? `全量（${snap.triage.reason}）` : "增量"}`];
   for (const e of snap.environments ?? []) {
     lines.push("", `### ${e.alias ?? e.label}`);
@@ -343,6 +345,14 @@ export function reportOf(snap, decisions, { dispatch = null, pendingHandoffs = n
     lines.push(`- 例行复核：失败 ${k.failedThreads ?? "未知"}，缺监听 ${k.needsWatchThreads ?? "未知"}，命名 ${k.needsRenameThreads ?? "未知"}，久审 ${k.convergenceAuditThreads ?? "未知"}，仅维护 ${k.patrolExcluded ?? "未知"}；容量 ${poolText(e.capacity) || "未知"}`);
   }
   for (const u of snap.unreachable ?? []) lines.push("", `### ${u.alias ?? u.label}`, `- 不可达：${u.error ?? u.status}`);
+  if (issueSync && (issueSync.synced?.length || issueSync.errors?.length)) {
+    lines.push("", "### 看板同步");
+    if (issueSync.synced?.length) {
+      const refs = issueSync.synced.map((x) => `${x.ref}（${x.from}→${x.to}）`).join("、");
+      lines.push(`- 已关闭问题置 done${issueSync.dryRun ? "（dry-run 未执行）" : ""}：${refs}`);
+    }
+    for (const e of issueSync.errors ?? []) lines.push(`- 同步失败 ${e.repo}${e.ref ? ` ${e.ref}` : ""}：${e.error}`);
+  }
   if (dispatch) {
     lines.push("", "### 本轮派活");
     if (dispatch.skipped) lines.push(`- 未派：${dispatch.skipped}`);
@@ -367,6 +377,33 @@ export function reportOf(snap, decisions, { dispatch = null, pendingHandoffs = n
   if (ask.length) lines.push("", "### 需要你决定", ...ask);
   if (blocked.length) lines.push("", "### 阻塞", ...blocked.map((d) => `- ${d.link ?? d.threadId}：${d.blocker ?? (d.results ?? []).filter((r) => !r.ok).map((r) => r.error).join("；")}`));
   return `${lines.join("\n")}\n`;
+}
+
+export async function syncClosedIssues({ loadConfigFn = null, runIssue = null, pauseCheck = null } = {}) {
+  const { loadConfig } = loadConfigFn ? { loadConfig: loadConfigFn } : await import(join(DISPATCH, "dispatch-config.mjs"));
+  const { config, errors } = loadConfig();
+  if (errors.length) return { skipped: errors.join("；"), synced: [], errors: [] };
+  if (config.mode === "off" || !config.repos.length) return { skipped: config.mode === "off" ? "mode 为 off" : "repos 为空", synced: [], errors: [] };
+  const isPaused = pauseCheck ?? (async () => {
+    const { configDir } = await import("./patrol-config.mjs");
+    return existsSync(join(configDir(), "PAUSE"));
+  });
+  if (await isPaused()) return { skipped: "PAUSE 存在", synced: [], errors: [] };
+  const issueRun = runIssue ?? (await import(join(DISPATCH, "issue-source.mjs"))).run;
+  const dryRun = config.mode === "dry-run";
+  const synced = [];
+  const syncErrors = [];
+  for (const r of config.repos) {
+    if (r.source !== "fast-ship") continue;
+    try {
+      const res = issueRun("sync-closed", { repo: r.repo, ...(dryRun ? { "dry-run": "1" } : {}) });
+      for (const s of res.synced ?? []) synced.push({ repo: r.repo, ...s });
+      for (const e of res.errors ?? []) syncErrors.push({ repo: r.repo, ...e });
+    } catch (e) {
+      syncErrors.push({ repo: r.repo, error: String(e.message ?? e) });
+    }
+  }
+  return { dryRun, synced, errors: syncErrors };
 }
 
 async function dispatchStatus(snap, dir) {
@@ -437,15 +474,17 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
       const snap = await runSnapshot({ self, connected: true, full: args.includes("--full") });
       writeFileSync(join(dir, "snapshot.json"), `${JSON.stringify(snap, null, 1)}\n`);
       const batches = judgeBatches(snap, { size: snap.config?.subagents?.judgeBatch ?? 4 });
-      const [watch, prefetched, dispatch] = await Promise.all([
+      const [watch, prefetched, dispatch, issueSync] = await Promise.all([
         watchAll(snap),
         prefetchJudge(snap, batches),
         dispatchStatus(snap, dir),
+        syncClosedIssues(),
       ]);
+      writeFileSync(join(dir, "issue-sync.json"), `${JSON.stringify(issueSync, null, 1)}\n`);
       batches.forEach((b, i) => writeFileSync(join(dir, `judge-${i + 1}.json`), `${JSON.stringify(judgeInput(snap, b, { out: join(dir, `judge-${i + 1}.out.json`), prefetched }), null, 1)}\n`));
       // 仅在快照与研判输入全部落盘成功后再更新 latest-dir，避免失败的 start 污染默认目录。
       if (!explicitDir) writeFileSync(LATEST_DIR_FILE, `${dir}\n`);
-      console.log(JSON.stringify(packOf(snap, { dir, batches, watch, dispatch }), null, 1));
+      console.log(JSON.stringify(packOf(snap, { dir, batches, watch, dispatch, issueSync }), null, 1));
     } else if (cmd === "review") {
       const files = args.filter((a) => !a.startsWith("--") && a !== opt("dir"));
       const decisions = mergeDecisions(files.map(readJson));
@@ -522,7 +561,9 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
       commitRound(state, snap);
       saveState(state);
       const dispatchFile = opt("dispatch");
-      process.stdout.write(reportOf(snap, decisions, { dispatch: dispatchFile ? readJson(dispatchFile) : null, pendingHandoffs: state.pendingHandoffs }));
+      const issueSyncFile = join(dir, "issue-sync.json");
+      const issueSync = existsSync(issueSyncFile) ? readJson(issueSyncFile) : null;
+      process.stdout.write(reportOf(snap, decisions, { dispatch: dispatchFile ? readJson(dispatchFile) : null, pendingHandoffs: state.pendingHandoffs, issueSync }));
     } else {
       console.error("用法：node patrol-round.mjs start --self <id> | review <judge 输出…> | run | finish [--dispatch <文件>]  （均可加 --dir）");
       process.exitCode = 2;

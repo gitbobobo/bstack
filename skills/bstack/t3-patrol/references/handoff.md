@@ -21,6 +21,7 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 `t3_thread_organize(action:"settle")` 必填 `closeout:{outcome,evidenceRef,deviceRef}`（缺项留线）：
 - `no-followup`：原任务与交付回执证无必交段；`accepted`：后续段实际接手活动（在队同写 `handoffResolve`）；`cancelled`/`release-deferred`：撤销或「发布择时」回报（在队 `handoffResolve` 用 cancelled 同证据）；`deviceRef`：下节核实，与交接互不替代。
 - **绑定工作树**：有绑定工作树须先按 `$git-prefs` 运行 `empty-worktree.mjs` 清空留壳并删本地分支（留目录壳即算已回收；「保留工作树待 GC」不算已回收）。未留壳时发 `action:"send"` 令来源线清空留壳并顺带核设备锁（维护线原样发 `maintenanceCleanupMessage`），不改 `none` 干等。
+- **来源 issue 状态**：任务带来源 issue（如 Fast Ship `问题ID`）且按 `no-followup`/`release-deferred` 结案时，须从收尾汇报确认该 issue 已置已完成（工作流状态 `done`，且已挂合并 PR）；未确认时不 settle，发 `action:"send"` 令来源线补挂 PR、关单并将工作流状态置 `done` 回读后回报（维护线原样发 `maintenanceIssueCloseoutMessage`）。有后续 PR 的 `accepted` 保持进行中，不置 `done`。
 
 ### settle 前核设备锁
 适用全待 settle 线（含无 PR/无树/已接手/旧线恢复）：

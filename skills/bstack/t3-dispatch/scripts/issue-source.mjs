@@ -22,7 +22,8 @@ export const USAGE = `用法（--repo 取 t3-dispatch.json 里 repos[].repo，�
   node issue-source.mjs list    --repo <key> [--excerpt 400]       可派的候选与跳过原因（--excerpt 0 不带正文摘要；派过 limits.maxAttempts 次的跳过）
   node issue-source.mjs show    --repo <key> --id <问题 ID>         单条详情（正文、共识、PR）
   node issue-source.mjs claim   --repo <key> --id <问题 ID>         认领（Fast Ship 置 in_progress），记入派活台账；输出带认领时间 at
-  node issue-source.mjs release --repo <key> --id <问题 ID>         归还到认领前的状态（已推进或有 PR 的不改），记入台账
+  node issue-source.mjs release --repo <key> --id <问题 ID>         归还到认领前的状态（已推进/有 PR 不改；已关闭且为 todo/in_progress 同步为 done），记入台账
+  node issue-source.mjs sync-closed --repo <key> [--dry-run 1]     将已关闭但工作流仍为 todo/in_progress 的问题同步为 done
   node issue-source.mjs render  --repo <key> --id <问题 ID> [--reason-file <文件>]
                                                                    按 repos[].template 渲染派活提示词
   node issue-source.mjs record  --repo <key> --id <问题 ID> --env <environmentId> --thread <threadId>
@@ -133,6 +134,8 @@ export function run(cmd, opts, { env = process.env, api } = {}) {
       appendLedger(r.released ? { event: "released", ...base, id, ref: r.ref, to: r.status } : { event: "retired", ...base, id, ref: r.ref, status: r.status, reason: r.reason }, env);
       return r;
     }
+    case "sync-closed":
+      return src.syncClosed(call, { ...repoCfg, dryRun: opts["dry-run"] === "1" });
     case "render": {
       const issue = opts.issue ?? src.show(call, { id: need("id") });
       const reason = opts["reason-file"] ? readFileSync(opts["reason-file"], "utf8").replace(/^\uFEFF/, "") : null;

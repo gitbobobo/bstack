@@ -131,7 +131,7 @@ test("旧版批处理入口不能绕过结案校验", async () => {
 });
 
 test("维护按快照与台账约束工具、目标和交接，研判自报权限无效", async () => {
-  const { validateMaintenance, recoveryMessage, deviceCheckMessage, cleanupMessage, finishMessage } = await import("./patrol-round.mjs");
+  const { validateMaintenance, recoveryMessage, deviceCheckMessage, cleanupMessage, issueCloseoutMessage, finishMessage } = await import("./patrol-round.mjs");
   const s = snap();
   const env = s.environments[0];
   env.maintenance = [
@@ -149,6 +149,7 @@ test("维护按快照与台账约束工具、目标和交接，研判自报权�
   const mergedSettle = { tool: "t3_thread_organize", args: { ...mergedArgs, action: "settle" } };
   const mergedDeviceSend = { tool: "t3_thread_send", args: { ...mergedArgs, mode: "auto", message: deviceCheckMessage } };
   const mergedCleanupSend = { tool: "t3_thread_send", args: { ...mergedArgs, mode: "auto", message: cleanupMessage } };
+  const mergedIssueCloseoutSend = { tool: "t3_thread_send", args: { ...mergedArgs, mode: "auto", message: issueCloseoutMessage } };
   const openPrArgs = { environmentId: "e1", threadId: "open-pr-user" };
   const openPrFinishSend = { tool: "t3_thread_send", args: { ...openPrArgs, mode: "auto", message: finishMessage } };
   const handoffArgs = { environmentId: "e1", threadId: "handoff-user" };
@@ -157,6 +158,7 @@ test("维护按快照与台账约束工具、目标和交接，研判自报权�
   check({ action: "none", calls: [{ tool: "t3_thread_update", args: { ...args, action: "rename", title: "排查 同步" } }] });
   check({ threadId: "merged-user", action: "send", recoveryEvidence: "", calls: [mergedDeviceSend] });
   check({ threadId: "merged-user", action: "send", recoveryEvidence: "", calls: [mergedCleanupSend] });
+  check({ threadId: "merged-user", action: "send", recoveryEvidence: "", calls: [mergedIssueCloseoutSend] });
   check({ threadId: "open-pr-user", action: "send", recoveryEvidence: "", calls: [openPrFinishSend] });
   check({
     threadId: "merged-user", action: "handoff", recoveryEvidence: "",
@@ -177,6 +179,7 @@ test("维护按快照与台账约束工具、目标和交接，研判自报权�
     { calls: [{ ...send, args: { ...args, message: "合并 PR" } }] },
     { calls: [{ ...send, args: { ...args, message: deviceCheckMessage } }] },
     { calls: [{ ...send, args: { ...args, message: cleanupMessage } }] },
+    { calls: [{ ...send, args: { ...args, message: issueCloseoutMessage } }] },
     { calls: [{ ...send, args: { ...args, message: finishMessage } }] },
     { recoveryEvidence: "", calls: [send] }, { action: "settle" }, { handoff: {} }, { handoffResolve: {} },
     { threadId: "open-pr-user", action: "send", calls: [{ tool: "t3_thread_send", args: { ...openPrArgs, message: "直接合并" } }] },
@@ -191,7 +194,7 @@ test("维护按快照与台账约束工具、目标和交接，研判自报权�
 });
 
 test("维护恢复与已合并结案在写入前复核状态未变化", async () => {
-  const { refreshRecovery, recoveryMessage, deviceCheckMessage, cleanupMessage, finishMessage } = await import("./patrol-round.mjs");
+  const { refreshRecovery, recoveryMessage, deviceCheckMessage, cleanupMessage, issueCloseoutMessage, finishMessage } = await import("./patrol-round.mjs");
   const s = snap();
   const at = Date.now() - 7200000;
   const item = { id: "u", status: "running", fault: "stalled-queued", faultRunId: "active", lastActivityAt: at, queuedRunId: "receipt" };
@@ -225,15 +228,39 @@ test("维护恢复与已合并结案在写入前复核状态未变化", async ()
   const md = { environmentId: "e1", threadId: "m", calls: [{ tool: "t3_thread_organize", args: { action: "settle" } }] };
   const mdSend = { environmentId: "e1", threadId: "m", calls: [{ tool: "t3_thread_send", args: { message: deviceCheckMessage } }] };
   const mdCleanup = { environmentId: "e1", threadId: "m", calls: [{ tool: "t3_thread_send", args: { message: cleanupMessage } }] };
+  const mdIssueCloseout = { environmentId: "e1", threadId: "m", calls: [{ tool: "t3_thread_send", args: { message: issueCloseoutMessage } }] };
   const mdFinish = { environmentId: "e1", threadId: "m", calls: [{ tool: "t3_thread_send", args: { message: finishMessage } }] };
   await refreshRecovery(s, md, read);
   await refreshRecovery(s, mdSend, read);
   await refreshRecovery(s, mdCleanup, read);
+  await refreshRecovery(s, mdIssueCloseout, read);
   await refreshRecovery(s, mdFinish, read);
   mergedThread = { status: "running", latestRunId: "run-7" };
   await assert.rejects(refreshRecovery(s, md, read), /已有新活动/);
   await assert.rejects(refreshRecovery(s, mdCleanup, read), /已有新活动/);
+  await assert.rejects(refreshRecovery(s, mdIssueCloseout, read), /已有新活动/);
   await assert.rejects(refreshRecovery(s, mdFinish, read), /已有新活动/);
   mergedThread = { status: "completed", latestRunId: "run-8" };
   await assert.rejects(refreshRecovery(s, mdSend, read), /已有新活动/);
+});
+
+test("巡检看板同步：auto 写回、dry-run 只查、报告仅在有同步或错误时输出", async () => {
+  const { syncClosedIssues, reportOf } = await import("./patrol-round.mjs");
+  const calls = [];
+  const runIssue = (cmd, opts) => {
+    calls.push({ cmd, opts });
+    return { synced: [{ id: "id-1", ref: "INT-2197", from: "todo", to: "done" }], errors: [] };
+  };
+  const cfg = (mode) => () => ({ config: { mode, repos: [{ repo: "host/o/r", source: "fast-ship" }] }, errors: [] });
+  const autoRes = await syncClosedIssues({ loadConfigFn: cfg("auto"), runIssue, pauseCheck: () => false });
+  assert.deepEqual(calls, [{ cmd: "sync-closed", opts: { repo: "host/o/r" } }]);
+  assert.equal(autoRes.dryRun, false);
+  assert.equal(autoRes.synced.length, 1);
+  const dryRes = await syncClosedIssues({ loadConfigFn: cfg("dry-run"), runIssue, pauseCheck: () => false });
+  assert.deepEqual(calls.at(-1), { cmd: "sync-closed", opts: { repo: "host/o/r", "dry-run": "1" } });
+  assert.equal(dryRes.dryRun, true);
+  const paused = await syncClosedIssues({ loadConfigFn: cfg("auto"), runIssue, pauseCheck: () => true });
+  assert.equal(paused.skipped, "PAUSE 存在");
+  assert.match(reportOf(snap(), [], { issueSync: autoRes }), /### 看板同步[\s\S]*INT-2197（todo→done）/);
+  assert.doesNotMatch(reportOf(snap(), [], { issueSync: { dryRun: false, synced: [], errors: [] } }), /### 看板同步/);
 });

@@ -10,16 +10,16 @@ description: 巡检线程命名、故障与已收敛/已合并收尾，推进巡
 
 ### 权限边界
 授权唯一出处：
-- **维护**：全未结业务线（含自建）查命名、故障与收尾；失当改名，取证确认故障原线恢复回读；本线 open PR 审查与检查已收敛且代理交回待合并的发固定收尾指令（`$pr-finish`）；PR 已合并的读完整收尾——给出明确下一站与交接提示词的入待交接队列（目标接手、工作树已留壳并核设备锁后 settle），确认无后续项的工作树已留壳并核设备锁后 settle（缺留壳或设备锁回读只发对应固定消息）；其余健康/暂停/未收尾/缺交接提示词留给用户不动。
+- **维护**：全未结业务线（含自建）查命名、故障与收尾；失当改名，取证确认故障原线恢复回读；本线 open PR 审查与检查已收敛且代理交回待合并的发固定收尾指令（`$pr-finish`）；PR 已合并的读完整收尾——给出明确下一站与交接提示词的入待交接队列（目标接手、工作树已留壳并核设备锁后 settle），确认无后续项的核来源 issue 已置完成（有来源 issue 时）、工作树已留壳并核设备锁后 settle（缺任一项只发对应固定消息）；其余健康/暂停/未收尾/缺交接提示词留给用户不动。
 - **交付**：仅派活 launched 与巡检交接目标（PR/容量/审查回执非授权）；以下仅限纳管交付。
 - **代答**：代答原任务提交/推/建 PR/复审/收尾与合本线 PR（含「收敛即交回」「未授权合并」）；合他人 PR/删数据/动生产/直推强推主分支交用户。
 - **验收豁免**：缺人工/实体设备验收以审查+自动化替代，写「按巡检授权豁免人工/实体设备验收」、替代证据与未测项，核余项（非 needsUser）。
-- **发布择时**：必交仅剩部署/发布/分发/通知用户→不入交接不问用户，令来源 issue 写「发布由用户择时进行」及未做操作、标完成并 settle。
+- **发布择时**：必交仅剩部署/发布/分发/通知用户→不入交接不问用户，令来源 issue 写「发布由用户择时进行」及未做操作、关单并将工作流状态置已完成（`done`）回读后 settle。
 - **技术归属**：归实现线与顾问，推 [收敛](references/convergence.md)；轮次与分歧非 needsUser。
 - **产出**：仅消息/监听/命名/交接/状态/派活（排障/量资源/回收归目标）；技能与提示词只读，缺口记「建议改技能」。凭据进程内用只报认证结果；非 ASCII 请求体写 UTF-8 无 BOM 文件。
 
 ## 1. 开局
-`node <P>/patrol-round.mjs start > /tmp/t3-patrol-pack.json`（缺 currentThreadId 补 `--self <id>`；退出码 2 仅报阻塞「巡检需在 ACP 类 harness 或 pi 上运行」）。后续 review/run/finish 必传 `--dir "$DIR"`；`subagentModelSelection`（研判/补货 low）与 `modelSelection`（实现/交接/恢复 medium）禁混用；warnings→「例行复核」（含「设备对照」走 [设备对照](references/snapshot.md#设备对照)），errors→「阻塞」，unreachable/带 error 跳过记一笔。
+`node <P>/patrol-round.mjs start > /tmp/t3-patrol-pack.json`（缺 currentThreadId 补 `--self <id>`；退出码 2 仅报阻塞「巡检需在 ACP 类 harness 或 pi 上运行」；派活启用时同步将各仓已关闭仍为 `todo`/`in_progress` 的 Fast Ship 问题置 `done`，`dry-run` 只查）。后续 review/run/finish 必传 `--dir "$DIR"`；`subagentModelSelection`（研判/补货 low）与 `modelSelection`（实现/交接/恢复 medium）禁混用；warnings→「例行复核」（含「设备对照」走 [设备对照](references/snapshot.md#设备对照)），errors→「阻塞」，unreachable/带 error 跳过记一笔。
 
 ## 2. 派子代理
 - **零批次**：`judge[]` 空→跳 3–4 步，有 `dispatch.refill[]` 异步派（不等），直进 5–6 步。
@@ -30,7 +30,7 @@ description: 巡检线程命名、故障与已收敛/已合并收尾，推进巡
 - 记 taskId/启动时间，派完即停等唤醒（禁读脚本/jq/预跑 capacity 或 `--dry-run`，唤醒不发进度）。研判超 5min 或临近时限 `task_cancel` 记「研判未完成」。补货不等，汇报后唤醒只回一行入库结果。
 
 ## 3. 审批与 4. 执行
-1. `node <P>/patrol-round.mjs review --dir "$DIR" <已产出 out…>`：审 `$DIR/decisions.json` 与待发全文并直接改（留一句理由）：越权交用户或删；needsUser 仅留用户授权/产品取舍/互斥要求/难辨交接身份；跨线冲突合并排序；settle 仅走 run，核收尾全文（`no-followup` 必有完整收尾确认无后续段，截断即补读）、工作树已留壳（保留待 GC 不算已回收）与 [结案门槛](references/handoff.md#结案门槛) 双证；缺留壳或设备锁改 `action:"send"` 补核（维护线用固定消息），不改 `none` 干等；缺输出记「研判未完成」不补取证。
+1. `node <P>/patrol-round.mjs review --dir "$DIR" <已产出 out…>`：审 `$DIR/decisions.json` 与待发全文并直接改（留一句理由）：越权交用户或删；needsUser 仅留用户授权/产品取舍/互斥要求/难辨交接身份；跨线冲突合并排序；settle 仅走 run，核收尾全文（`no-followup` 必有完整收尾确认无后续段，截断即补读）、来源 issue 完成态（带来源 issue 的 `no-followup`/`release-deferred` 须确认已置 `done`）、工作树已留壳（保留待 GC 不算已回收）与 [结案门槛](references/handoff.md#结案门槛) 双证；缺任一项改 `action:"send"` 补核（维护线用对应固定消息），不改 `none` 干等；缺输出记「研判未完成」不补取证。
 2. `node <P>/patrol-round.mjs run --dir "$DIR"`：失败走 [恢复](references/recovery.md)；补救置 `results[i]=null` 重跑一次，仍败记阻塞与恢复条件。用语凭证据：已发送/排队（有 messageId/runId 未启）、已启动，执行待验证（running 或未证动作）、已执行/已完成（下轮见动作证据）。
 
 ## 5. 派活与 6. 记账汇报

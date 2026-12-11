@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureLabels, claim, list, release, repoKeyOf, resolveProject, sourceBlock } from "./sources/fast-ship.mjs";
+import { ensureLabels, claim, list, release, repoKeyOf, resolveProject, sourceBlock, syncClosed } from "./sources/fast-ship.mjs";
 import { ledgerSummary, readLedger, renderMessage, run } from "./issue-source.mjs";
 import { loadConfig, validateRepos } from "./dispatch-config.mjs";
 
@@ -34,7 +34,8 @@ function fakeApi({ projects = [], issues = [] } = {}) {
     let m = p.match(/^\/api\/projects\/([^/]+)\/issues$/);
     if (method === "GET" && m) {
       const want = qs.get("workflow_status");
-      const all = [...byId.values()].filter((i) => (i.internal_meta?.workflow_status || "unset") === want);
+      const wantState = qs.get("state");
+      const all = [...byId.values()].filter((i) => (!wantState || i.state === wantState) && (i.internal_meta?.workflow_status || "unset") === want);
       const size = Number(qs.get("page_size"));
       const page = Number(qs.get("page"));
       // 真实列表接口不返回正文。
@@ -123,15 +124,52 @@ test("认领：回读状态不在准入里、已关闭、已有 PR 都拒绝；�
   assert.equal(writes.length, 1);
 });
 
-test("归还：只改仍是 in_progress 的问题，unset 写成空串", () => {
-  const { api, writes } = fakeApi({ issues: [issue(1, { internal_meta: { workflow_status: "in_progress" } }), issue(2, { internal_meta: { workflow_status: "done" } })] });
+test("归还：只改 open 且仍是 in_progress 的问题；已关闭且为 todo/in_progress 直接同步为 done", () => {
+  const { api, writes, byId } = fakeApi({
+    issues: [
+      issue(1, { internal_meta: { workflow_status: "in_progress" } }),
+      issue(2, { internal_meta: { workflow_status: "done" } }),
+      issue(4, { state: "closed", internal_meta: { workflow_status: "in_progress" } }),
+      issue(5, { state: "closed", internal_meta: { workflow_status: "done" } }),
+    ],
+  });
   assert.equal(release(api, { id: "id-1", to: "unset" }).released, true);
   assert.deepEqual(writes[0].body, { workflow_status: "" });
   assert.equal(release(api, { id: "id-2", to: "todo" }).released, false);
-  assert.equal(writes.length, 1);
+  const closedSynced = release(api, { id: "id-4", to: "todo" });
+  assert.equal(closedSynced.released, false);
+  assert.equal(closedSynced.synced, true);
+  assert.equal(byId.get("id-4").internal_meta.workflow_status, "done");
+  assert.equal(release(api, { id: "id-5", to: "todo" }).released, false);
+  assert.equal(writes.length, 2);
   const withPr = fakeApi({ issues: [issue(3, { internal_meta: { workflow_status: "in_progress" }, pull_requests: [{ url: "u" }] })] });
   assert.match(release(withPr.api, { id: "id-3", to: "todo" }).reason, /PR/);
   assert.equal(withPr.writes.length, 0);
+});
+
+test("同步已关闭问题：只将 state=closed 且 workflow_status 为 todo/in_progress 的置 done，不动 open 与 unset", () => {
+  const { api, writes, byId } = fakeApi({
+    issues: [
+      issue(1, { state: "closed", internal_meta: { workflow_status: "todo" } }),
+      issue(2, { state: "closed", internal_meta: { workflow_status: "in_progress" } }),
+      issue(3, { state: "closed" }),
+      issue(4, { state: "closed", internal_meta: { workflow_status: "done" } }),
+      issue(5, { state: "open", internal_meta: { workflow_status: "todo" } }),
+      issue(6, { state: "open", internal_meta: { workflow_status: "in_progress" } }),
+    ],
+  });
+  const dry = syncClosed(api, { repo: REPO, project: "p1", dryRun: true });
+  assert.deepEqual(dry.synced.map((s) => s.ref), ["INT-1", "INT-2"]);
+  assert.ok(dry.synced.every((s) => s.planned));
+  assert.equal(writes.length, 0);
+  const res = syncClosed(api, { repo: REPO, project: "p1" });
+  assert.deepEqual(res.synced.map((s) => `${s.ref}:${s.from}->${s.to}`), ["INT-1:todo->done", "INT-2:in_progress->done"]);
+  assert.deepEqual(res.errors, []);
+  assert.equal(byId.get("id-1").internal_meta.workflow_status, "done");
+  assert.equal(byId.get("id-2").internal_meta.workflow_status, "done");
+  assert.equal(byId.get("id-3").internal_meta, undefined);
+  assert.equal(byId.get("id-5").internal_meta.workflow_status, "todo");
+  assert.equal(byId.get("id-6").internal_meta.workflow_status, "in_progress");
 });
 
 test("附加块与模板：保留 Fast Ship 的项目/问题 ID 行，多行理由逐行引用", () => {
@@ -278,7 +316,7 @@ test("--help 不读配置直接给出各子命令用法，并说明 --id 取 lis
     const script = fileURLToPath(new URL("./issue-source.mjs", import.meta.url));
     const r = spawnSync(process.execPath, [script, "--help"], { env: { PATH: process.env.PATH, HOME: dir, BSTACK_CONFIG_DIR: dir }, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
-    for (const cmd of ["list", "show", "claim", "release", "render", "record", "ledger"]) assert.match(r.stdout, new RegExp(`issue-source\\.mjs ${cmd}\\b`));
+    for (const cmd of ["list", "show", "claim", "release", "sync-closed", "render", "record", "ledger"]) assert.match(r.stdout, new RegExp(`issue-source\\.mjs ${cmd}\\b`));
     assert.match(r.stdout, /不是 INT-123/);
     const bad = spawnSync(process.execPath, [script, "show", "--repo"], { env: { PATH: process.env.PATH, HOME: dir, BSTACK_CONFIG_DIR: dir }, encoding: "utf8" });
     assert.equal(bad.status, 2);

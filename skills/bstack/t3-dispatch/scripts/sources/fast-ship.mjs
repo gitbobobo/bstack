@@ -208,13 +208,46 @@ export function claim(api, { id, statuses }) {
   return { id, ref: issue.reference, projectId: issue.project_id, prevStatus: status, status: "in_progress" };
 }
 
-// 只归还仍是 in_progress 且没有 PR 的问题：线程可能已经推进到 done、交了 PR，或用户手动改过。
+// 仅在 open 且仍是 in_progress 且无 PR 时归还；若问题已关闭且工作流仍停在 todo/in_progress，直接同步为 done。
 export function release(api, { id, to }) {
   const { issue, status } = metaOf(api, id);
+  if (issue.state === "closed") {
+    if (status === "todo" || status === "in_progress") {
+      setStatus(api, id, "done");
+      return { id, ref: issue.reference, status: "done", released: false, synced: true, reason: `问题已关闭，已同步工作流 ${status} -> done` };
+    }
+    return { id, ref: issue.reference, status, released: false, reason: "问题已关闭，不归还" };
+  }
   if (status !== "in_progress") return { id, ref: issue.reference, status, released: false, reason: `当前是 ${status}，不改` };
   if ((issue.pull_requests ?? []).length) return { id, ref: issue.reference, status, released: false, reason: "已关联 PR，不改" };
   setStatus(api, id, to);
   return { id, ref: issue.reference, status: to, released: true };
+}
+
+// 同步已关闭但看板工作流仍停在 todo/in_progress 的问题到 done（不动 unset，避免刷历史关单 updated_at）。
+export function syncClosed(api, { repo, project, dryRun = false }) {
+  const pid = project ?? resolveProject(api, repo);
+  const synced = [];
+  const errors = [];
+  for (const status of ["todo", "in_progress"]) {
+    for (let page = 1; ; page++) {
+      const d = data(api("GET", `/api/projects/${pid}/issues?state=closed&workflow_status=${status}&sort=updated_desc&page=${page}&page_size=${PAGE}`), "列已关闭问题");
+      for (const issue of d.items) {
+        if (dryRun) {
+          synced.push({ id: issue.id, ref: issue.reference, from: status, to: "done", planned: true });
+          continue;
+        }
+        try {
+          setStatus(api, issue.id, "done");
+          synced.push({ id: issue.id, ref: issue.reference, from: status, to: "done" });
+        } catch (e) {
+          errors.push({ id: issue.id, ref: issue.reference, from: status, error: String(e.message ?? e) });
+        }
+      }
+      if (d.items.length < PAGE) break;
+    }
+  }
+  return { repo, project: pid, dryRun, synced, errors };
 }
 
 // Fast Ship「启动线程」生成的附加块，子线程经 Fast Ship MCP 按项目/问题 ID 处理。
