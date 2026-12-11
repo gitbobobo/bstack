@@ -33,7 +33,7 @@ failed/interrupted/非用户 cancelled/queued 超 `queuedMinutes`/running 久无
 - `resource`：停在「【等待资源】」→ 分诊含释放或满时限按 t3-orchestrator 重查；否则 `none`
 - `decision`：产品决策 → 原任务有口径直答；可选改进保原行为记独立建议收尾；仅原任务必需写 `needsUser`
 - `authorize`：原任务覆盖授权 →「同意，按原任务继续，后续同类步骤不用再问」
-- `leftovers`：遗留未分必交/建议 → 分必交段（提示词+目标设备）与独立建议（t3-dispatch）；无必交写「无后续段」收尾
+- `leftovers`：遗留未分必交/建议或只列范围缺交接提示词 → 令来源补各必交段（提示词+目标设备+有序/无序）与独立建议（t3-dispatch），不写 `needsUser`；无必交写「无后续段」收尾
 - `tech`：方案/范围/PR 归属/轮次耗尽 → `pr-review-loop` + `route.mjs advisor` 定案实施
 - `link-pr`：等审查未关联 PR → `link_pull_request`+`watch_pull_request` 重读继续
 - `review-result`：未处理结论且停 → 写 HEAD/出处，重读按 `pr-review-loop` 继续

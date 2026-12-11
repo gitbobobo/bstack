@@ -10,12 +10,12 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 
 ## 关联与分流
 - 合并/收尾缺 PR 关联→核原任务与汇报 URL/仓/归属，加 `link_pull_request` 再核收尾（标题 PR 号仅线索；证据不足留线）。
-- 对照 `$pr-finish` 与原任务/issue（审查唤醒不代交接）：必交入队；仅剩发布走 [权限边界](../SKILL.md#权限边界)；独立建议交 t3-dispatch；写明且无后续段即无交接；未区分/未写→令来源补必交提示词/依据/目标设备（否则「无后续段」），本轮不 settle。
+- 对照 `$pr-finish` 与原任务/issue（审查唤醒不代交接）：必交入队；仅剩发布走 [权限边界](../SKILL.md#权限边界)；独立建议交 t3-dispatch；写明且无后续段即无交接；未区分/缺可直接派发的交接提示词→纳管线发 `action:"send"` 令来源补各剩余段提示词/依据/目标设备及有序或无序（否则「无后续段」），不写 `needsUser`，本轮不 settle。
 
 ## 有提示词时
-1. **目标环境**：有设备名直用；仅技术栈查仓文档；均无留来源。不确定不交接不 settle，需辨认写 needsUser。
+1. **目标环境**：有设备名直用；仅技术栈按环境与仓分工映射；列出多个无明确先后依赖的平台/设备时，全部映射到 `candidates[]` 由出队按空位动态挑（多端先后顺序绝不写 `needsUser`）。仅当完全无法映射到环境时才留来源或写 `needsUser`。
 2. **查重**：目标 `t3_thread_search` 搜 PR 号与来源 id，已有接手直接验收不入账。
-3. **launch**：`projectId` 从目标 `t3_project_list`（翻完分页）匹配 `canonicalKey`；`title` 按 [命名](naming.md)；`message` 原样贴提示词（保首行斜杠命令）末加 `> 交接自 <来源 link>`；仅核验标 `verificationOnly:true`。多段后续按依赖区分：
+3. **launch**：`projectId` 从目标 `t3_project_list`（翻完分页）匹配 `canonicalKey`；`title` 按 [命名](naming.md)；`message` 原样贴提示词（保首行斜杠命令）末加 `> 交接自 <来源 link>`；仅核验标 `verificationOnly:true`。多段后续按依赖区分（未明写先后依赖的默认按无序处理）：
    - **单目标或有序多段**：写 `targetEnvironmentId` + `launch`；有序多段只建首段，末加 `> 后续：合并后按同一提示词换新 PR 号交接给 <下一台设备>`。
    - **无序多段（任一候选设备先接均可，一次仍只接 1 棒）**：省略 `targetEnvironmentId`/`launch`，改写 `candidates:[{targetEnvironmentId,label,launch:{projectId,title,message,verificationOnly?}}]`（不手写 `> 后续：`）；出队自动挑余位最多的空闲候选建线，并把其余候选自动附到 `> 后续：` 传递。
    建线脚本补 `/t3-orchestrator`（verificationOnly 原样发），研判不补。遗留入 summary 标去向。
