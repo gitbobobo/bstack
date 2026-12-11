@@ -85,16 +85,33 @@ function handoffTarget(entry) {
   return match && match[1] === entry.targetEnvironmentId ? { environmentId: match[1], threadId: match[2] } : null;
 }
 
+function validateLaunch(launch, prefix = "launch") {
+  for (const key of ["projectId", "title", "message"]) {
+    if (typeof launch?.[key] !== "string" || !launch[key].trim()) throw new Error(`${prefix} 缺少 ${key}`);
+  }
+  if (Object.hasOwn(launch, "verificationOnly") && typeof launch.verificationOnly !== "boolean") throw new Error(`${prefix}.verificationOnly 必须是布尔值`);
+}
+
 export function putHandoff(state, entry) {
-  for (const key of ["sourceEnvironmentId", "sourceThreadId", "sourceLink", "targetEnvironmentId", "canonicalKey", "task", "handoffRef", "waitingSince", "blocker"]) {
+  for (const key of ["sourceEnvironmentId", "sourceThreadId", "sourceLink", "canonicalKey", "task", "handoffRef", "waitingSince", "blocker"]) {
     if (typeof entry[key] !== "string" || !entry[key].trim()) throw new Error(`交接缺少 ${key}`);
   }
+  const hasTarget = typeof entry.targetEnvironmentId === "string" && entry.targetEnvironmentId.trim().length > 0;
+  const hasCandidates = Array.isArray(entry.candidates) && entry.candidates.length > 0;
+  if (!hasTarget && !hasCandidates) throw new Error("交接缺少 targetEnvironmentId 或非空 candidates");
+  if (entry.launchedThreadLink != null && !hasTarget) throw new Error("已建线交接缺少 targetEnvironmentId");
   if (!Number.isFinite(Date.parse(entry.waitingSince))) throw new Error("waitingSince 必须是日期");
-  if (entry.launch != null) {
-    for (const key of ["projectId", "title", "message"]) {
-      if (typeof entry.launch[key] !== "string" || !entry.launch[key].trim()) throw new Error(`launch 缺少 ${key}`);
+  if (entry.launch != null) validateLaunch(entry.launch);
+  if (entry.candidates != null) {
+    if (!Array.isArray(entry.candidates) || !entry.candidates.length) throw new Error("candidates 必须是非空数组");
+    const seen = new Set();
+    for (const [i, c] of entry.candidates.entries()) {
+      if (typeof c?.targetEnvironmentId !== "string" || !c.targetEnvironmentId.trim()) throw new Error(`candidates[${i}] 缺少 targetEnvironmentId`);
+      if (seen.has(c.targetEnvironmentId)) throw new Error(`candidates[${i}] 重复的 targetEnvironmentId：${c.targetEnvironmentId}`);
+      seen.add(c.targetEnvironmentId);
+      if (c.label != null && (typeof c.label !== "string" || !c.label.trim())) throw new Error(`candidates[${i}].label 必须是非空字符串`);
+      validateLaunch(c.launch, `candidates[${i}].launch`);
     }
-    if (Object.hasOwn(entry.launch, "verificationOnly") && typeof entry.launch.verificationOnly !== "boolean") throw new Error("launch.verificationOnly 必须是布尔值");
   }
   if (entry.sourceRelease != null) {
     for (const key of ["runId", "worktreePath", "verifiedAt", "deliveryRef", "idleRef"]) {

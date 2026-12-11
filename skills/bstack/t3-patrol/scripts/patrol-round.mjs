@@ -84,7 +84,7 @@ export function packOf(snap, { dir, batches, watch = [], dispatch, issueSync = n
     ...(issueSync && (issueSync.synced?.length || issueSync.errors?.length) ? { issueSync } : {}),
     maxConcurrent: snap.config?.subagents?.maxConcurrent ?? 3,
     judge: batches.map((b, i) => ({ file: join(dir, `judge-${i + 1}.json`), out: join(dir, `judge-${i + 1}.out.json`), env: b.alias, items: b.items.length })),
-    handoffs: (snap.pendingHandoffs ?? []).map((h) => ({ source: h.sourceLink, target: h.targetEnvironmentId, blocker: h.blocker, launched: h.launchedThreadLink ?? null })),
+    handoffs: (snap.pendingHandoffs ?? []).map((h) => ({ source: h.sourceLink, target: h.targetEnvironmentId ?? (h.candidates ?? []).map((c) => c.label ?? c.targetEnvironmentId).join("/"), blocker: h.blocker, launched: h.launchedThreadLink ?? null })),
     dispatch,
   };
 }
@@ -274,7 +274,7 @@ export function mergeDecisions(lists) {
 export const reviewLine = (d) => [
   [d.title ?? d.threadId, d.kind, d.action, d.summary,
     ...(d.calls ?? []).map((c) => `${c.tool}${c.args?.title ? `「${c.args.title}」` : ""}`),
-    d.handoff ? `交接：→${d.handoff.targetEnvironmentId ?? "待定"}${d.handoff.launch ? ` 建线「${d.handoff.launch.title ?? ""}」` : ""}${d.handoff.needsUser ? "（待确认）" : ""}` : "",
+    d.handoff ? `交接：→${d.handoff.targetEnvironmentId ?? (d.handoff.candidates?.map((c) => c.label ?? c.targetEnvironmentId).join("/") || "待定")}${d.handoff.launch ? ` 建线「${d.handoff.launch.title ?? ""}」` : d.handoff.candidates?.length ? ` 候选 ${d.handoff.candidates.length} 台` : ""}${d.handoff.needsUser ? "（待确认）" : ""}` : "",
     d.handoffResolve ? `销账：${d.handoffResolve.outcome}` : "",
     d.closeout ? `结案：${JSON.stringify(d.closeout)}` : "",
     d.needsUser ? `需要你决定：${d.needsUser}` : "", d.blocker ? `阻塞：${d.blocker}` : ""].filter(Boolean).join("｜"),

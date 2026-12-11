@@ -160,3 +160,30 @@ test("派出计划带合并问题与线程标题；已建线、重复或被认�
   assert.ok(consumed({ threadId: "t", pending: "x" }) && consumed({ duplicate: {} }) && consumed({ error: "主问题认领失败：x" }));
   assert.ok(!consumed({ error: "建线程失败：x" }));
 });
+
+test("无序多目标交接：动态挑选空闲候选（余位多者优先），自动附其余候选到后续提示，全满时阻塞", () => {
+  const cand = (id, label) => ({ targetEnvironmentId: id, label, launch: { projectId: `${id}-mus`, title: `交接-${label}`, message: "交接正文" } });
+  const multi = {
+    sourceThreadId: "src-1", sourceLink: "<src-1>", canonicalKey: MUS, waitingSince: "2026-11-01T00:00:00Z",
+    candidates: [cand("e-mini", "Mac mini"), cand("e-pc", "PC"), cand("e-mbp", "MBP")],
+  };
+  const cap = { environments: [env("e-mini", [0, 0]), env("e-pc", [2, 0]), env("e-mbp", [1, 0])] };
+  const p = plan({ capacity: cap, handoffs: [multi], pool: { repos: { [MUS]: [entry("1")] } } });
+  assert.equal(p.handoffPlan.length, 1);
+  assert.equal(p.handoffPlan[0].target, "pc/heavy");
+  assert.equal(p.handoffPlan[0].handoff.targetEnvironmentId, "e-pc");
+  assert.match(p.handoffPlan[0].handoff.launch.message, /> 后续：合并后按同一提示词换新 PR 号交接给 Mac mini、MBP（顺序不限，空闲设备优先）$/);
+  assert.equal(p.picks.length, 1, "同一交接一次只占 1 个名额，同池余位继续派新题");
+  assert.equal(p.slots.find((s) => s.environmentId === "e-mbp").used, 0, "未选中的候选设备不占名额");
+  // 两台候选均满载时阻塞并列明原因，不占池。
+  const full = plan({ capacity: { environments: [env("e-mini", [0, 0]), env("e-pc", [0, 0]), env("e-mbp", [0, 0])] }, handoffs: [multi] });
+  assert.ok(!full.handoffPlan[0].slot);
+  assert.match(full.handoffPlan[0].blocked, /候选均不可建线/);
+  assert.match(full.handoffPlan[0].blocked, /mini\/heavy 没有空位/);
+  assert.match(full.handoffPlan[0].blocked, /pc\/heavy 没有空位/);
+  // 剩 2 台挑 1 台后，后续提示只含未选中的 1 台且不加“顺序不限”。
+  const two = { ...multi, candidates: [cand("e-mini", "Mac mini"), cand("e-pc", "PC")] };
+  const p2 = plan({ capacity: { environments: [env("e-mini", [0, 0]), env("e-pc", [1, 0])] }, handoffs: [two] });
+  assert.equal(p2.handoffPlan[0].handoff.targetEnvironmentId, "e-pc");
+  assert.match(p2.handoffPlan[0].handoff.launch.message, /> 后续：合并后按同一提示词换新 PR 号交接给 Mac mini$/);
+});

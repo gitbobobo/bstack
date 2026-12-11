@@ -51,6 +51,18 @@ const slotFor = (capacity, slots, environmentId, repo) => {
   return s ? { slot: s, projectId: project.id } : null;
 };
 
+const envAlias = (capacity, environmentId) => {
+  const e = (capacity.environments ?? []).find((x) => x.environmentId === environmentId);
+  return e ? (e.alias ?? e.label ?? environmentId) : null;
+};
+
+function appendRemainingCandidates(message, remaining, capacity) {
+  if (!remaining.length || /(?:^|\n)>\s*后续[:：]/.test(message)) return message;
+  const names = remaining.map((c) => c.label ?? envAlias(capacity, c.targetEnvironmentId) ?? c.targetEnvironmentId);
+  const suffix = remaining.length > 1 ? "（顺序不限，空闲设备优先）" : "";
+  return `${message.trimEnd()}\n\n> 后续：合并后按同一提示词换新 PR 号交接给 ${names.join("、")}${suffix}`;
+}
+
 // 只决定出队顺序；check(entry, repo) 返回 freshnessOf 结果，不通过的题目不占空位。
 export function queuePlan({ capacity, config, environments, pool, ledger, handoffs = [], check = () => ({ ok: true }), now = Date.now() }) {
   const summary = ledgerSummary(ledger, { now });
@@ -59,6 +71,39 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
   const slots = slotsOf(capacity);
   const handoffPlan = [];
   for (const h of [...handoffs].filter((x) => !x.launchedThreadLink).sort((a, b) => Date.parse(a.waitingSince) - Date.parse(b.waitingSince))) {
+    if (h.candidates?.length) {
+      const targetLabel = h.candidates.map((c) => c.label ?? envAlias(capacity, c.targetEnvironmentId) ?? c.targetEnvironmentId).join("/");
+      if (h.needsUser) {
+        handoffPlan.push({ handoff: h, target: targetLabel, blocked: `等你授权：${h.needsUser}` });
+        continue;
+      }
+      let best = null;
+      const reasons = [];
+      for (const c of h.candidates) {
+        const name = c.label ?? envAlias(capacity, c.targetEnvironmentId) ?? c.targetEnvironmentId;
+        const hit = slotFor(capacity, slots, c.targetEnvironmentId, h.canonicalKey);
+        if (!hit) { reasons.push(`${name} 不可达或无该仓库项目`); continue; }
+        const t = `${hit.slot.alias}/${hit.slot.pool}`;
+        if (!c.launch) { reasons.push(`${t} 未写 launch`); continue; }
+        if (c.launch.projectId !== hit.projectId) { reasons.push(`${t} launch.projectId（${c.launch.projectId}）与目标仓库项目（${hit.projectId}）不一致`); continue; }
+        const avail = hit.slot.free - hit.slot.used;
+        if (avail <= 0) { reasons.push(`${t} 没有空位`); continue; }
+        if (!best || avail > best.avail) best = { candidate: c, hit, target: t, avail };
+      }
+      if (best) {
+        best.hit.slot.used++;
+        const remaining = h.candidates.filter((c) => c.targetEnvironmentId !== best.candidate.targetEnvironmentId);
+        const resolved = {
+          ...h,
+          targetEnvironmentId: best.candidate.targetEnvironmentId,
+          launch: { ...best.candidate.launch, message: appendRemainingCandidates(best.candidate.launch.message, remaining, capacity) },
+        };
+        handoffPlan.push({ handoff: resolved, target: best.target, slot: best.hit.slot });
+      } else {
+        handoffPlan.push({ handoff: h, target: targetLabel, blocked: `候选均不可建线：${reasons.join("；")}` });
+      }
+      continue;
+    }
     const hit = slotFor(capacity, slots, h.targetEnvironmentId, h.canonicalKey);
     const target = hit ? `${hit.slot.alias}/${hit.slot.pool}` : h.targetEnvironmentId;
     if (h.needsUser) {

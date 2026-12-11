@@ -122,3 +122,18 @@ test("交接可带启动信息，缺字段拒绝", () => {
   assert.throws(() => putHandoff(state, { ...entry, launch: { ...verification, verificationOnly: "true" } }), /verificationOnly/);
   assert.throws(() => putHandoff(state, { ...entry, launch: { projectId: "p" } }), /launch 缺少 title/);
 });
+
+test("交接支持无序候选目标 candidates，校验重复与已建线 targetEnvironmentId", () => {
+  const state = { pendingHandoffs: [] };
+  const base = { ...entry };
+  delete base.targetEnvironmentId;
+  const cand = (id, label) => ({ targetEnvironmentId: id, label, launch: { projectId: `p-${id}`, title: `交接-${label}`, message: "交接提示词" } });
+  putHandoff(state, { ...base, candidates: [cand("mini", "mac-mini"), cand("pc", "PC")] });
+  assert.equal(state.pendingHandoffs.length, 1);
+  assert.equal(state.pendingHandoffs[0].candidates.length, 2);
+  assert.throws(() => putHandoff(state, { ...base, candidates: [] }), /candidates/);
+  assert.throws(() => putHandoff(state, { ...base, candidates: [cand("mini", "A"), cand("mini", "B")] }), /重复/);
+  assert.throws(() => putHandoff(state, { ...base, candidates: [cand("mini", "A")], launchedThreadLink: "t3-thread://v2/mini/t1" }), /targetEnvironmentId/);
+  putHandoff(state, { ...base, candidates: [cand("mini", "A")], targetEnvironmentId: "mini", launchedThreadLink: "t3-thread://v2/mini/t1" });
+  assert.deepEqual(state.managedThreads, [{ environmentId: "mini", threadId: "t1" }]);
+});

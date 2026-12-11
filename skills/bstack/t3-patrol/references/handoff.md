@@ -4,7 +4,7 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 
 ## 待交接队列
 完成=**目标线实际接手**。`pendingHandoffs` 按来源环境+线程去重；dispatch-queue 有位给带 launch 项建线回写 `launchedThreadLink`（占 1 位），needsUser 不建线不占池：
-- **入账**：写 handoff（schema 见 [研判](judge.md#4-输出格式)；`waitingSince` 为收尾 ISO；就绪无 needsUser 写 launch）；更新原样带 `launchedThreadLink`（原 `waitingSince` 保留）。
+- **入账**：写 handoff（schema 见 [研判](judge.md#4-输出格式)；`waitingSince` 为收尾 ISO；就绪无 needsUser 写 `targetEnvironmentId`+`launch`，无序多目标写 `candidates`）；更新原样带 `launchedThreadLink`（原 `waitingSince` 保留）。
 - **复核**：已建线→证目标本段命令/改动/验证后写 `handoffResolve` 走「结案门槛」（建线≠接手；准备失败走 [工作树准备失败](recovery.md#工作树准备失败) 留队）；未建线→授权到位去 needsUser 补 launch。
 - **销账**：`handoffResolve` 指接手活动或撤销原文。
 
@@ -15,7 +15,10 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 ## 有提示词时
 1. **目标环境**：有设备名直用；仅技术栈查仓文档；均无留来源。不确定不交接不 settle，需辨认写 needsUser。
 2. **查重**：目标 `t3_thread_search` 搜 PR 号与来源 id，已有接手直接验收不入账。
-3. **launch**：`projectId` 从目标 `t3_project_list`（翻完分页）匹配 `canonicalKey`；`title` 按 [命名](naming.md)；`message` 原样贴提示词（保首行斜杠命令）末加 `> 交接自 <来源 link>`（多段只建首段，加 `> 后续：合并后按同一提示词换新 PR 号交接给 <下一台设备>`）；仅核验标 `verificationOnly:true`。建线脚本补 `/t3-orchestrator`（verificationOnly 原样发），研判不补。遗留入 summary 标去向。
+3. **launch**：`projectId` 从目标 `t3_project_list`（翻完分页）匹配 `canonicalKey`；`title` 按 [命名](naming.md)；`message` 原样贴提示词（保首行斜杠命令）末加 `> 交接自 <来源 link>`；仅核验标 `verificationOnly:true`。多段后续按依赖区分：
+   - **单目标或有序多段**：写 `targetEnvironmentId` + `launch`；有序多段只建首段，末加 `> 后续：合并后按同一提示词换新 PR 号交接给 <下一台设备>`。
+   - **无序多段（任一候选设备先接均可，一次仍只接 1 棒）**：省略 `targetEnvironmentId`/`launch`，改写 `candidates:[{targetEnvironmentId,label,launch:{projectId,title,message,verificationOnly?}}]`（不手写 `> 后续：`）；出队自动挑余位最多的空闲候选建线，并把其余候选自动附到 `> 后续：` 传递。
+   建线脚本补 `/t3-orchestrator`（verificationOnly 原样发），研判不补。遗留入 summary 标去向。
 
 ## 结案门槛
 `t3_thread_organize(action:"settle")` 必填 `closeout:{outcome,evidenceRef,deviceRef}`（缺项留线）：
