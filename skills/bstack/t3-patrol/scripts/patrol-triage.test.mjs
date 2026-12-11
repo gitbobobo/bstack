@@ -168,9 +168,11 @@ test("在跑线程优先按实质活动时间 lastActivityAt 判沉默，避免�
 test("待交接精细分诊：就绪待建线/等待中可压制，目标进展/异常/目标池空出立即叫醒", () => {
   const hold = { kind: "handoff", waitFor: "等空位或接手", recheckAt: new Date(NOW + 120 * 60000).toISOString() };
   const base = { status: "completed", lastMsgAt: ago(120), lastRunEndedAt: ago(120), prs: ["o/r#1:merged"] };
-  // 已写 launch 等待 dispatch-queue 自动建线：有 hold 时静默
+  // 已写 launch 或 candidates 等待 dispatch-queue 自动建线：有 hold 时静默
   const queued = { ...base, pendingHandoff: { targetEnvironmentId: "pc", launch: { projectId: "p", title: "t", message: "m" } } };
   assert.equal(triageOf(queued, { since, thresholds, now: NOW, hold }).triage, "quiet");
+  const queuedMulti = { ...base, pendingHandoff: { candidates: [{ targetEnvironmentId: "pc", launch: { projectId: "p", title: "t", message: "m" } }] } };
+  assert.equal(triageOf(queuedMulti, { since, thresholds, now: NOW, hold }).triage, "quiet");
   // 等用户决定：有 hold 时静默（由报告直接呈报 needsUser）
   const ask = { ...base, pendingHandoff: { targetEnvironmentId: "pc", needsUser: "生产授权" } };
   assert.equal(triageOf(ask, { since, thresholds, now: NOW, hold }).triage, "quiet");

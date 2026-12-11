@@ -551,7 +551,7 @@ function finalizeEnv(raw, ctx, { targetBySource, envCapacityById }) {
     const pendingHandoff = item.pendingHandoff ?? ctx.state.pendingHandoffs.find((h) => h.sourceEnvironmentId === env.environmentId && h.sourceThreadId === item.id);
     const handoffTarget = pendingHandoff ? targetBySource.get(key) ?? null : null;
     let handoffTargetPoolReady = false;
-    if (pendingHandoff && !pendingHandoff.launchedThreadLink && !pendingHandoff.launch && !pendingHandoff.needsUser) {
+    if (pendingHandoff && !pendingHandoff.launchedThreadLink && !pendingHandoff.launch && !pendingHandoff.candidates?.length && !pendingHandoff.needsUser) {
       const targetCap = envCapacityById.get(pendingHandoff.targetEnvironmentId);
       const repoKey = Object.keys(targetCap?.freeByRepo ?? {}).find((k) => k.toLowerCase() === String(pendingHandoff.canonicalKey ?? "").toLowerCase());
       handoffTargetPoolReady = Boolean(targetCap && !(targetCap.blocked?.length) && repoKey && targetCap.freeByRepo[repoKey] > 0);

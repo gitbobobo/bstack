@@ -4,8 +4,8 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 
 ## 待交接队列
 完成=**目标线实际接手**。`pendingHandoffs` 按来源环境+线程去重；dispatch-queue 有位给带 launch 项建线回写 `launchedThreadLink`（占 1 位），needsUser 不建线不占池：
-- **入账**：写 handoff（schema 见 [研判](judge.md#4-输出格式)；`waitingSince` 为收尾 ISO；就绪无 needsUser 写 `targetEnvironmentId`+`launch`，无序多目标写 `candidates`）；更新原样带 `launchedThreadLink`（原 `waitingSince` 保留）。
-- **复核**：已建线→证目标本段命令/改动/验证后写 `handoffResolve` 走「结案门槛」（建线≠接手；准备失败走 [工作树准备失败](recovery.md#工作树准备失败) 留队）；未建线→授权到位去 needsUser 补 launch。
+- **入账**：写 handoff（schema 见 [研判](judge.md#4-输出格式)；`waitingSince` 为收尾 ISO；就绪无 needsUser 写 `targetEnvironmentId`+`launch`，无序多目标写 `candidates`）；更新原样带 `launchedThreadLink`（原 `waitingSince` 保留）。**不因「同设备有更早排队项」或「共享设备可能占用」而省略 `launch`/`candidates`**——出队脚本按 `waitingSince` 与池容量自动排队，共享设备由新线程启动后按锁协调。
+- **复核**：已建线→证目标本段命令/改动/验证后写 `handoffResolve` 走「结案门槛」（建线≠接手；准备失败走 [工作树准备失败](recovery.md#工作树准备失败) 留队）；未建线→授权到位去 needsUser 补 launch；目标池有空位唤醒时，对照 `context.openThreads` 核实旧 `blocker` 提及的前序线程是否仍在途——前序已不在 `openThreads`（已合/已结）即视为解除，立即补 `launch`/`candidates`，禁照抄旧 `blocker`；单目标卡在满载池且来源仍有其他无序设备时，改写为 `candidates[]` 让空闲设备先接。
 - **销账**：`handoffResolve` 指接手活动或撤销原文。
 
 ## 关联与分流
