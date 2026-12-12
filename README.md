@@ -56,7 +56,7 @@ git 操作偏好：可审计提交、rebase 同步远程，以及按用户要求
 
 ### pr-finish
 
-PR 收尾：整合目标分支、合并、分流遗留，再关闭关联问题并回收工作树与分支。[SKILL.md](skills/general/pr-finish/SKILL.md)
+PR 收尾：整合目标分支、合并、分流遗留，再关闭关联问题并回收工作树、分支和 T3 设备会话。[SKILL.md](skills/general/pr-finish/SKILL.md)
 
 ### test-audit
 

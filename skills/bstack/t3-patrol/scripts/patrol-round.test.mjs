@@ -1,7 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { runCalls } from "./patrol-batch.mjs";
-import { judgeBatches, judgeInput, mergeDecisions, packOf, reportOf, reviewLine, settleGuard } from "./patrol-round.mjs";
+import { deviceRequestBlock, deviceCheckMessage, judgeBatches, judgeInput, mergeDecisions, packOf, reportOf, reviewLine, settleGuard } from "./patrol-round.mjs";
+
+test("设备单项核验：已有证据、待补读或已经发过就阻断，重新开设备才重查", () => {
+  const ev = { activity: [], deviceCheck: { verified: false } };
+  assert.equal(deviceRequestBlock(ev), null);
+  assert.ok(deviceRequestBlock({ deviceCheck: { verified: true, evidenceRef: "pos 1350" } }));
+  assert.ok(deviceRequestBlock({ deviceCheck: { needsReadback: true, reason: "截断" } }));
+  ev.activity.push({ pos: 1, type: "user_message", text: deviceCheckMessage });
+  assert.ok(deviceRequestBlock(ev));
+  ev.activity.push({ pos: 2, type: "dynamic_tool", title: "mcp__t3-code__device_open" });
+  assert.equal(deviceRequestBlock(ev), null);
+});
 
 const modelSelection = { instanceId: "pi", model: "cliproxyapi/deepseek-v4.1-flash", options: { thinking: "medium" } };
 const subagentModelSelection = { instanceId: "pi", model: "cliproxyapi/deepseek-v4.1-flash", options: { thinking: "low" } };
@@ -158,6 +169,7 @@ test("维护按快照与台账约束工具、目标和交接，研判自报权�
   check({ action: "none", calls: [{ tool: "t3_thread_update", args: { ...args, action: "rename", title: "排查 同步" } }] });
   check({ threadId: "merged-user", action: "send", recoveryEvidence: "", calls: [mergedDeviceSend] });
   check({ threadId: "merged-user", action: "send", recoveryEvidence: "", calls: [mergedCleanupSend] });
+  assert.throws(() => check({ threadId: "merged-user", calls: [mergedCleanupSend, mergedDeviceSend] }), /合成一条消息/);
   check({ threadId: "merged-user", action: "send", recoveryEvidence: "", calls: [mergedIssueCloseoutSend] });
   check({ threadId: "open-pr-user", action: "send", recoveryEvidence: "", calls: [openPrFinishSend] });
   check({

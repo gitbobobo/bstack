@@ -90,10 +90,12 @@ export function packOf(snap, { dir, batches, watch = [], dispatch, issueSync = n
 }
 
 export const recoveryMessage = "【巡检恢复】请在原工作区核对已有工作，恢复到故障前的中断点，保留排队中的用户指令。本次维护只核验恢复情况。";
-export const deviceCheckMessage = "【巡检】收结前核查设备锁：请调用无参 device_list；若有 open 会话请按 hostId/deviceId 逐个 device_close（Simlock/EAS 传 shutdown:true），再调用一次无参 device_list 回报 open 列表与失败项。不要做其他改动，也不要等我确认。";
-export const cleanupMessage = "【巡检】收结前回收当前工作树：请核对工作区干净且改动均已合入目标分支，再按 `$git-prefs`「删除当前工作树」在当前链接树根目录运行 `empty-worktree.mjs` 清空留壳并删本地分支；顺带调用无参 device_list 核查设备锁（有 open 会话则逐个 device_close，Simlock/EAS 传 shutdown:true，再 device_list 回报），完成后回报结果。不要做其他改动，也不要等我确认。";
-export const issueCloseoutMessage = "【巡检】收结前核对来源问题状态：请确认本任务关联的来源 issue（如 Fast Ship）已按 `$pr-finish` 完成收尾——全需求已落地时补挂合并 PR、关单并将工作流状态置为已完成（done）且回读确认；若仍有必交后续段则保持进行中并说明。顺带核对当前工作树已留壳且无残留设备锁，完成后回报结果。不要做其他改动，也不要等我确认。";
-export const finishMessage = "【巡检】PR 已收敛，请使用 `$pr-finish` 技能收尾并回报；不要等我确认。";
+const deviceStep = "复用本线最后一次无参 device_list 的 open=[] 回执（之后无新开或在途操作）；否则调用无参 device_list，仅有 open 时逐个按 hostId/deviceId 执行 device_close（Simlock/EAS 传 shutdown:true）并复查。回报 open 与失败项。";
+export const deviceCheckMessage = "【巡检】收结前核查设备锁：" + deviceStep + "只核设备，不等确认。";
+const cleanupStep = "若仍绑定未留壳的链接树，核实工作区干净、改动已合入且无他用后，按 `$git-prefs` 在当前树根运行 `empty-worktree.mjs` 留壳并删本地分支。";
+export const cleanupMessage = "【巡检】收结前回收当前工作树：" + cleanupStep + deviceStep + "只处理以上事项，不等确认。";
+export const issueCloseoutMessage = "【巡检】收结前核对来源问题状态：按 `$pr-finish` 在全需求落地时补挂合并 PR、关单并将工作流置 done，回读确认；仍有必交段则保持进行中并说明。" + cleanupStep + deviceStep + "一次回报问题状态、回收结果和设备锁，只处理以上事项，不等确认。";
+export const finishMessage = "【巡检】PR 已收敛，请使用 `$pr-finish` 一次完成收尾，合并后回报交接、问题状态、工作树回收和设备锁。" + deviceStep + "不要等我确认。";
 
 const QUEUED_STATUS = new Set(["preparing", "queued", "starting"]);
 const LIVE_STATUS = new Set(["preparing", "queued", "starting", "running", "waiting"]);
@@ -188,8 +190,8 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
     context: contextOf(snap),
     items, out,
     ...(batch.items.some((i) => i.kind === "maintenance") ? { maintenanceRecoveryMessage: recoveryMessage } : {}),
-    ...(batch.items.some((i) => i.kind === "maintenance" && (i.mergedIdle || i.pendingHandoff)) ? { maintenanceDeviceCheckMessage: deviceCheckMessage, maintenanceCleanupMessage: cleanupMessage, maintenanceIssueCloseoutMessage: issueCloseoutMessage } : {}),
-    ...(batch.items.some((i) => i.kind === "maintenance" && i.openPrIdle) ? { maintenanceFinishMessage: finishMessage } : {}),
+    ...(batch.items.some(isSettleCandidate) ? { maintenanceDeviceCheckMessage: deviceCheckMessage, maintenanceCleanupMessage: cleanupMessage, maintenanceIssueCloseoutMessage: issueCloseoutMessage } : {}),
+    ...(batch.items.some((i) => i.openPrIdle || i.kind === "hot") ? { maintenanceFinishMessage: finishMessage } : {}),
     commands: {
       evidence: `node ${join(SCRIPTS, "patrol-evidence.mjs")} --thread <threadId>@${batch.environmentId} [--pr <owner/repo#N>@<PR URL>] [--after <position>] [--queue] [--devices]`,
     },
@@ -197,9 +199,11 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
 }
 
 // 执行边界以快照身份为准，整批校验先于任何副作用。
+const closeoutMessages = new Set([deviceCheckMessage, cleanupMessage, issueCloseoutMessage, finishMessage]);
 const isAllowedSendArgs = (args) => !Object.keys(args ?? {}).some((k) => !["threadId", "environmentId", "mode", "message"].includes(k));
 
 export function validateMaintenance(snap, decisions, managed = managedKeys()) {
+  const sentCloseouts = new Set();
   const restricted = new Map();
   for (const env of snap.environments ?? []) {
     for (const item of [...(env.patrolExcluded ?? []), ...(env.maintenance ?? [])]) {
@@ -227,6 +231,10 @@ export function validateMaintenance(snap, decisions, managed = managedKeys()) {
     }
     for (const c of d.calls ?? []) {
       const target = threadKey(c.args?.environmentId, c.args?.threadId);
+      if (c.tool === "t3_thread_send" && closeoutMessages.has(c.args?.message)) {
+        if (sentCloseouts.has(target)) throw new Error("同一目标的收尾缺项须合成一条消息");
+        sentCloseouts.add(target);
+      }
       if (!item && !restricted.has(target) && (!c.args?.threadId || managed.has(target))) continue;
       if (!item || key !== target) throw new Error("maintenance 调用目标不符");
       if (item.needsRename && c.tool === "t3_thread_update" && c.args.action === "rename" && hasRef(c.args.title)) continue;
@@ -238,6 +246,18 @@ export function validateMaintenance(snap, decisions, managed = managedKeys()) {
       throw new Error("maintenance 只允许命名、有证据的故障恢复、已收敛 PR 收尾或已合并收尾结案/交接");
     }
   }
+}
+
+// 与研判解耦：补读失败、已有空锁证据或同一请求仍未解决时，不再唤醒目标。
+export function deviceRequestBlock(ev) {
+  const check = ev.deviceCheck;
+  if (!check || check.needsReadback) return ev.error ?? check?.reason ?? "需补读设备锁证据";
+  if (check.verified) return "已有设备锁证据，改核结案：" + check.evidenceRef;
+  const prior = ev.activity?.findLast((i) => i.type === "user_message" && i.text?.startsWith("【巡检】收结前核查设备锁"));
+  if (prior && !ev.activity.some((i) => i.pos > prior.pos && i.type === "dynamic_tool" && /(?:^|__)device_open$/.test(i.title))) {
+    return "已请求核验且未见新开设备，核对原回执或记录阻塞";
+  }
+  return null;
 }
 
 export async function refreshRecovery(snap, d, read = call) {
@@ -254,7 +274,7 @@ export async function refreshRecovery(snap, d, read = call) {
       throw new Error("maintenance 故障证据已变化或缺少 run 身份，请重新研判");
     }
   }
-  const hasCloseoutCall = pendingCalls.some((c) => isSettle(c) || (c.tool === "t3_thread_send" && [deviceCheckMessage, cleanupMessage, issueCloseoutMessage, finishMessage].includes(c.args?.message)));
+  const hasCloseoutCall = pendingCalls.some((c) => isSettle(c) || (c.tool === "t3_thread_send" && closeoutMessages.has(c.args?.message)));
   if (hasCloseoutCall) {
     if (LIVE_STATUS.has(r.thread?.status) || (item.latestRunId && r.thread?.latestRunId !== item.latestRunId)) {
       throw new Error("maintenance 线程已有新活动，请重新研判");
@@ -500,7 +520,10 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
       for (const d of decisions) {
         if (d.handoffDone) continue;
         if (d.handoff) putHandoff(state, d.handoff);
+        // 补做尚未交回时，保留已建线的接手记录供下轮结案复核。
         if (d.handoffResolve && (d.calls ?? []).some((c) => settleGuard(d, c, pending))) continue;
+        if (d.handoffResolve?.outcome === "accepted" && d.calls?.some((c) => c.tool === "t3_thread_send") &&
+            pending.some((h) => h.launchedThreadLink && sourceKey(h) === sourceKey(d.handoffResolve))) continue;
         if (d.handoffResolve) resolveHandoff(state, d.handoffResolve);
         if (d.handoff || d.handoffResolve) d.handoffDone = true;
       }
@@ -523,6 +546,14 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
           if (blocked) {
             d.results[i] = { tool: c.tool, ok: false, error: blocked };
             continue;
+          }
+          if (c.tool === "t3_thread_send" && c.args.message === deviceCheckMessage) {
+            const ev = await threadEvidence(`${c.args.threadId}@${c.args.environmentId}`, { devices: true, localEnvironmentId: snap.localEnvironmentId });
+            const error = deviceRequestBlock(ev);
+            if (error) {
+              d.results[i] = { tool: c.tool, ok: false, error };
+              continue;
+            }
           }
           // 执行 settle 前即时复核本机设备锁，防止预取与执行之间重新打开设备。
           if (isSettle(c) && (!c.args?.environmentId || (snap.localEnvironmentId && c.args.environmentId === snap.localEnvironmentId))) {

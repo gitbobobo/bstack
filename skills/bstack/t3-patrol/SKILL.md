@@ -10,7 +10,7 @@ description: 巡检线程命名、故障与已收敛/已合并收尾，推进巡
 
 ### 权限边界
 授权唯一出处：
-- **维护**：全未结业务线（含自建）查命名、故障与收尾；失当改名，取证确认故障原线恢复回读；本线 open PR 审查与检查已收敛且代理交回待合并的发固定收尾指令（`$pr-finish`）；PR 已合并的读完整收尾——给出明确下一站与交接提示词的入待交接队列（目标接手、工作树已留壳并核设备锁后 settle），确认无后续项的核来源 issue 已置完成（有来源 issue 时）、工作树已留壳并核设备锁后 settle（缺任一项只发对应固定消息）；其余健康/暂停/未收尾/缺交接提示词留给用户不动。
+- **维护**：全未结业务线（含自建）查命名、故障与收尾；失当改名，取证确认故障原线恢复回读；本线 open PR 审查与检查已收敛且代理交回待合并的发固定收尾指令（`$pr-finish`）；PR 已合并的读完整收尾——给出明确下一站与交接提示词的入待交接队列（目标接手、工作树已留壳并核设备锁后 settle），确认无后续项的核来源 issue 已置完成（有来源 issue 时）、工作树已留壳并核设备锁后 settle（补做限一条对应固定消息）；其余健康/暂停/未收尾/缺交接提示词留给用户不动。
 - **交付**：仅派活 launched 与巡检交接目标（PR/容量/审查回执非授权）；以下仅限纳管交付。
 - **代答**：代答原任务提交/推/建 PR/复审/收尾与合本线 PR（含「收敛即交回」「未授权合并」）；合他人 PR/删数据/动生产/直推强推主分支交用户。
 - **验收豁免**：缺人工/实体设备验收以审查+自动化替代，写「按巡检授权豁免人工/实体设备验收」、替代证据与未测项，核余项（非 needsUser）。
@@ -30,8 +30,8 @@ description: 巡检线程命名、故障与已收敛/已合并收尾，推进巡
 - 记 taskId/启动时间，派完即停等唤醒（禁读脚本/jq/预跑 capacity 或 `--dry-run`，唤醒不发进度）。研判超 5min 或临近时限 `task_cancel` 记「研判未完成」。补货不等，汇报后唤醒只回一行入库结果。
 
 ## 3. 审批与 4. 执行
-1. `node <P>/patrol-round.mjs review --dir "$DIR" <已产出 out…>`：审 `$DIR/decisions.json` 与待发全文并直接改（留一句理由）：越权交用户或删；needsUser 仅留用户授权/产品取舍/互斥要求/无法映射到环境的交接目标（无序多端的接力顺序由出队按空位自动决定、纳管线缺交接提示词令来源线补，均不属 needsUser）；跨线冲突合并排序；settle 仅走 run，核收尾全文（`no-followup` 必有完整收尾确认无后续段，截断即补读）、来源 issue 完成态（带来源 issue 的 `no-followup`/`release-deferred` 须确认已置 `done`）、工作树已留壳（保留待 GC 不算已回收）与 [结案门槛](references/handoff.md#结案门槛) 双证；缺任一项改 `action:"send"` 补核（维护线用对应固定消息），不改 `none` 干等；缺输出记「研判未完成」不补取证。
-2. `node <P>/patrol-round.mjs run --dir "$DIR"`：失败走 [恢复](references/recovery.md)；补救置 `results[i]=null` 重跑一次，仍败记阻塞与恢复条件。用语凭证据：已发送/排队（有 messageId/runId 未启）、已启动，执行待验证（running 或未证动作）、已执行/已完成（下轮见动作证据）。
+1. `node <P>/patrol-round.mjs review --dir "$DIR" <已产出 out…>`：审 `$DIR/decisions.json` 与待发全文并直接改（留一句理由）：越权交用户或删；needsUser 仅留用户授权/产品取舍/互斥要求/无法映射到环境的交接目标（无序多端的接力顺序由出队按空位自动决定、纳管线缺交接提示词令来源线补，均不属 needsUser）；跨线冲突合并排序；settle 仅走 run，核收尾全文（`no-followup` 必有完整收尾确认无后续段，截断即补读）、来源 issue 完成态（带来源 issue 的 `no-followup`/`release-deferred` 须确认已置 `done`）、工作树已留壳（保留待 GC 不算已回收）与 [结案门槛](references/handoff.md#结案门槛) 双证；按门槛区分证据未读全与实际未做：前者补读，后者合成一条指令；同一目标本轮最多一条收尾消息；缺输出记「研判未完成」不补取证。
+2. `node <P>/patrol-round.mjs run --dir "$DIR"`：设备核验被拦先按 [结案门槛](references/handoff.md#结案门槛) 用原回执重判，证齐本轮改 settle；其余失败走 [恢复](references/recovery.md)；补救置 `results[i]=null` 重跑一次，仍败记阻塞与恢复条件。用语凭证据：已发送/排队（有 messageId/runId 未启）、已启动，执行待验证（running 或未证动作）、已执行/已完成（下轮见动作证据）。
 
 ## 5. 派活与 6. 记账汇报
 `dispatch.enabled` 假或固定模型额度未恢复→暂缓建线记原因，直跑 finish（无 `--dispatch`）。否则单命令（mode:auto 禁先 `--dry-run`，勿手工 t3_thread_read，勿 `&&` 短路 finish）：

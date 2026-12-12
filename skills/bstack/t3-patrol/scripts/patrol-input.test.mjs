@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { deviceCheckFromActivity, deviceCheckLocal, parseArgs, threadInputs } from "./patrol-evidence.mjs";
+import { deviceCheckFromActivity, deviceCheckLocal, deviceCheckOf, parseArgs, threadInputs } from "./patrol-evidence.mjs";
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "patrol-input-"));
@@ -83,6 +83,31 @@ test("批量调用逐条执行，坏条目单独失败，结果可直接作补�
   assert.deepEqual(JSON.parse(batchOut).calls.map((c) => c.ok), [true, false, false]);
   assert.equal(threadInputs(JSON.parse(batchOut))[0].threadId, "active");
   assert.equal(threadInputs(JSON.parse(batchOut))[0].environmentId, "e");
+});
+
+test("远端长清单只续读最新一条；旧空回执不能掩盖新回执缺页", async () => {
+  const title = "mcp__t3-code__device_list";
+  const text = JSON.stringify({ toolName: title, input: {}, output: { structuredContent: { devices: ["x".repeat(7200)], open: [] } } });
+  const old = { position: 1, sourceThreadId: "t", type: "dynamic_tool", title, status: "completed", text };
+  const item = { ...old, position: 2, itemId: "latest", text: text.slice(0, 4000), textTruncated: true, nextTextOffset: 4000 };
+  const tailItems = [old, item];
+  const read = async (tool, args) => {
+    assert.equal(tool, "t3_thread_read");
+    assert.equal(args.environmentId, "remote");
+    assert.equal(args.itemId, "latest");
+    assert.equal(args.textOffset, 4000);
+    return { items: [{ ...item, text: text.slice(4000), textTruncated: false }] };
+  };
+  const ok = await deviceCheckOf("t", "remote", { tailItems, read });
+  assert.equal(ok.verified, true);
+  assert.match(ok.evidenceRef, /pos 2/);
+  for (const fail of [async () => { throw Error("offline"); }, async () => ({ items: [{ ...item, itemId: "other", text: text.slice(4000), textTruncated: false }] })]) {
+    const result = await deviceCheckOf("t", "remote", { tailItems, read: fail });
+    assert.equal(result.verified, false);
+    assert.equal(result.needsReadback, true);
+  }
+  tailItems.push({ ...old, position: 3, title: "device_open", text: "{}" });
+  assert.equal((await deviceCheckOf("t", "remote", { tailItems, read })).verified, false);
 });
 
 test("设备锁核查：仅完整、无过滤、目标自身的 device_list open=[] 且后续无新 device_open 才通过", async (t) => {

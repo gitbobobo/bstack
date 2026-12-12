@@ -5,7 +5,7 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 ## 待交接队列
 完成=**目标线实际接手**。`pendingHandoffs` 按来源环境+线程去重；dispatch-queue 有位给带 launch 项建线回写 `launchedThreadLink`（占 1 位），needsUser 不建线不占池：
 - **入账**：写 handoff（schema 见 [研判](judge.md#4-输出格式)；`waitingSince` 为收尾 ISO；就绪无 needsUser 写 `targetEnvironmentId`+`launch`，无序多目标写 `candidates`）；更新原样带 `launchedThreadLink`（原 `waitingSince` 保留）。**不因「同设备有更早排队项」或「共享设备可能占用」而省略 `launch`/`candidates`**——出队脚本按 `waitingSince` 与池容量自动排队，共享设备由新线程启动后按锁协调。
-- **复核**：已建线→证目标本段命令/改动/验证后写 `handoffResolve` 走「结案门槛」（建线≠接手；准备失败走 [工作树准备失败](recovery.md#工作树准备失败) 留队）；未建线→授权到位去 needsUser 补 launch；目标池有空位唤醒时，对照 `context.openThreads` 核实旧 `blocker` 提及的前序线程是否仍在途——前序已不在 `openThreads`（已合/已结）即视为解除，立即补 `launch`/`candidates`，禁照抄旧 `blocker`；单目标卡在满载池且来源仍有其他无序设备时，改写为 `candidates[]` 让空闲设备先接。
+- **复核**：已建线→证目标本段命令/改动/验证后走「结案门槛」（建线≠接手；准备失败走 [工作树准备失败](recovery.md#工作树准备失败) 留队）；未建线→授权到位去 needsUser 补 launch；目标池有空位唤醒时，对照 `context.openThreads` 核实旧 `blocker` 提及的前序线程是否仍在途——前序已不在 `openThreads`（已合/已结）即视为解除，立即补 `launch`/`candidates`，禁照抄旧 `blocker`；单目标卡在满载池且来源仍有其他无序设备时，改写为 `candidates[]` 让空闲设备先接。
 - **销账**：`handoffResolve` 指接手活动或撤销原文。
 
 ## 关联与分流
@@ -23,11 +23,11 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 ## 结案门槛
 `t3_thread_organize(action:"settle")` 必填 `closeout:{outcome,evidenceRef,deviceRef}`（缺项留线）：
 - `no-followup`：原任务与交付回执证无必交段；`accepted`：后续段实际接手活动（在队同写 `handoffResolve`）；`cancelled`/`release-deferred`：撤销或「发布择时」回报（在队 `handoffResolve` 用 cancelled 同证据）；`deviceRef`：下节核实，与交接互不替代。
-- **绑定工作树**：有绑定工作树须先按 `$git-prefs` 运行 `empty-worktree.mjs` 清空留壳并删本地分支（留目录壳即算已回收；「保留工作树待 GC」不算已回收）。未留壳时发 `action:"send"` 令来源线清空留壳并顺带核设备锁（维护线原样发 `maintenanceCleanupMessage`），不改 `none` 干等。
-- **来源 issue 状态**：任务带来源 issue（如 Fast Ship `问题ID`）且按 `no-followup`/`release-deferred` 结案时，须从收尾汇报确认该 issue 已置已完成（工作流状态 `done`，且已挂合并 PR）；未确认时不 settle，发 `action:"send"` 令来源线补挂 PR、关单并将工作流状态置 `done` 回读后回报（维护线原样发 `maintenanceIssueCloseoutMessage`）。有后续 PR 的 `accepted` 保持进行中，不置 `done`。
+- **绑定工作树**：有链接树须已按 `$git-prefs` 清空留壳并删本地分支（保留待 GC 不算）。
+- **来源 issue**：`no-followup`/`release-deferred` 须确认已挂合并 PR、关单并回读工作流 `done`（有来源时）；`accepted` 保持进行中。
 
-### settle 前核设备锁
-适用全待 settle 线（含无 PR/无树/已接手/旧线恢复）：
-1. 看 `deviceCheck`（或 `patrol-evidence.mjs --thread <id>@<env> --devices`）：仅信目标自身 `device_list` 成功 `open:[]` 且回读无新/在途 `device_open`（巡检自身不算；禁 `statev2.sqlite` `LIKE`）。
-2. 有占/不明→改 `action:"send"`，发「【巡检】」令目标无参 `device_list`→按 hostId/deviceId `device_close`（Simlock/EAS `shutdown:true`）→再 `device_list` 报 open 与失败项；waitFor「目标线程设备锁已释放」，按间隔设 recheckMinutes。
-3. 回读无会话与待释租约才 settle；仍占/难验记设备/错误/恢复条件，走幂等升级。
+### 一次补齐
+合看原收尾全文与后续补充回执；核设备、补关单等短回复不替代原交接。逐项分流：
+1. **已有证据**：仅信本线无过滤 `device_list` 成功 `open:[]` 且之后无新开或在途操作。`deviceCheck.verified` → 复用 `evidenceRef` 作 `deviceRef`。全齐当轮 settle，在队同写 `handoffResolve`。
+2. **待补读**：`needsReadback`、缺设备证据或回复称已核却未验证，先用 `commands.evidence --devices` 补读尾部（不传 `--after`）。仍截断、在途或同一核验已发且无新开 → 留线记 `blocker`、原位置与恢复条件，不重发也不放行。
+3. **待补做**：合并全部可执行缺项，`action:"send"` 只发一条。按首个缺项选覆盖余项的固定消息：来源问题 `maintenanceIssueCloseoutMessage` → 留壳 `maintenanceCleanupMessage` → 仅缺设备 `maintenanceDeviceCheckMessage`（无回执、非全量、仍占或之后新开）。纳管线另有必交事项时一并写入。`waitFor` 列全缺项；已建线的接手记录保留到结案再销账；撤销或队外接手及时销账以免重复建线。

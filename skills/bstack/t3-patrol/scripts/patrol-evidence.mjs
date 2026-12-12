@@ -171,26 +171,29 @@ function summarizeDeviceEvents(events, { source, complete }) {
       if (status === "completed" || !status) {
         const parsed = parseDeviceListOpen(ev.output);
         if (parsed.ok) {
+          scopeUnknownSeen = false;
           lastList = { ref: ev.ref, at: ev.at ?? null, parseOk: true, openCount: parsed.open.length };
           openAfterLastList = false;
-        }
+        } else scopeUnknownSeen = true;
       }
     }
   }
-  const verified = Boolean(complete && lastList?.parseOk && lastList.openCount === 0 && !openAfterLastList && !pendingDeviceOp);
+  const needsReadback = !complete || pendingDeviceOp || scopeUnknownSeen;
+  const verified = Boolean(!needsReadback && lastList?.parseOk && lastList.openCount === 0 && !openAfterLastList);
   let reason = null;
   if (!verified) {
-    if (!complete) reason = "未读到当前尾部，无法确认设备锁状态，需请目标线程执行 device_list 核实";
+    if (!complete) reason = "未读到当前尾部，先补读目标线程活动";
     else if (pendingDeviceOp) reason = "存在未完成的设备工具调用，需等结束并复核 device_list";
+    else if (scopeUnknownSeen) reason = "device_list 参数或结果不完整，补读原工具回执，勿重发核验";
     else if (openAfterLastList) reason = "最近一次全量 device_list 后仍有新的 device_open，需请目标线程复核无参数 device_list 并关闭会话";
     else if (lastList && lastList.parseOk && lastList.openCount > 0) reason = `目标线程最近全量 device_list 仍有 ${lastList.openCount} 个未关会话，需发消息请其 device_close 后复核`;
     else if (filteredListSeen) reason = "仅见带 hostId 过滤的 device_list，未覆盖全部宿主机，需请目标线程执行无参数 device_list 核实";
-    else if (scopeUnknownSeen) reason = "尾部 activity 缺少 device_list 参数元数据或结果被截断，无法确认无过滤，需请目标线程执行无参数 device_list 核实";
     else reason = `未见目标线程完整且无过滤的 device_list open=[] 回读（device_open=${deviceOpenCount}），按结案门槛需请目标线程执行无参数 device_list 核实`;
   }
   return {
     source,
     verified,
+    ...(needsReadback ? { needsReadback: true } : {}),
     deviceOpenCount,
     deviceCloseCount,
     deviceListCount,
@@ -262,13 +265,33 @@ export function deviceCheckFromActivity(items, { readToTail = true, threadId = n
   return summarizeDeviceEvents(events, { source: "mcp-activity", complete: readToTail });
 }
 
-export async function deviceCheckOf(threadId, environmentId, { localEnvironmentId = null, tailItems = null, readToTail = true, dbPath } = {}) {
+// 只补最新设备清单，避免放大整批命令输出。续页不完整或版本变化时保留截断标记。
+async function completeList(item, scope, read) {
+  let part = item;
+  let text = item.text;
+  for (let n = 0; n < 5 && part.textTruncated; n++) {
+    const offset = part.nextTextOffset;
+    if (!item.itemId || !Number.isInteger(offset) || offset !== text?.length) return item;
+    const page = await read("t3_thread_read", { ...scope, view: "activity", itemId: item.itemId, textOffset: offset, maxCharsPerItem: 20000 }).catch(() => null);
+    part = page?.items?.[0];
+    if (part?.itemId !== item.itemId || part.updatedAt !== item.updatedAt || part.sourceThreadId !== item.sourceThreadId || !part.text) return item;
+    text += part.text;
+  }
+  return part.textTruncated === false ? { ...item, text, textTruncated: false } : item;
+}
+
+export async function deviceCheckOf(threadId, environmentId, { localEnvironmentId = null, tailItems = null, readToTail = true, dbPath, read = call } = {}) {
   const isLocal = !environmentId || (localEnvironmentId && environmentId === localEnvironmentId);
   if (isLocal) {
     const local = await deviceCheckLocal(threadId, { dbPath });
     if (local) return local;
   }
-  return deviceCheckFromActivity(tailItems ?? [], { readToTail, threadId });
+  const items = [...(tailItems ?? [])];
+  const last = items.findLastIndex((i) => i.type === "dynamic_tool" && (!i.sourceThreadId || i.sourceThreadId === threadId) && /(?:^|__)device_list$/.test(i.title));
+  if (readToTail && items[last]?.textTruncated) {
+    items[last] = await completeList(items[last], { threadId, environmentId }, read);
+  }
+  return deviceCheckFromActivity(items, { readToTail, threadId });
 }
 
 export async function threadEvidence(spec, { items = 30, chars = 1500, messageChars = null, after = null, queue = false, devices = false, localEnvironmentId = null } = {}) {
