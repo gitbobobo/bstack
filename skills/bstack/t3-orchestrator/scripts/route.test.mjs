@@ -64,18 +64,19 @@ const opt = (o) => ["--options", JSON.stringify(o)];
 
 test("check: 清单外组合非点名恒红、用户点名降级 warn", () => {
   fail(["--provider", "codex", "--model", "gpt-6-astra"], "入口清单");
+  fail(["--provider", "codex", "--model", "gpt-6.2-sol"], "入口清单");
   fail(["--provider", "pi", "--model", "opencode-go/glm-5.3-flash"], "入口清单");
   ok(["--provider", "pi", "--model", "cliproxyapi/grok-4.6", "--user-named"]);
 });
 
 test("check: 快速模式恒红", () => {
   fail(["--provider", "pi", "--model", "cliproxyapi/glm-5.3-flash", ...opt({ thinking: "high", fastMode: true })], "fastMode");
-  fail(["--provider", "codex", "--model", "gpt-6.2-sol", ...opt({ reasoningEffort: "medium", serviceTier: "priority" })], "priority");
+  fail(["--provider", "codex", "--model", "gpt-6.3-astra", ...opt({ reasoningEffort: "medium", serviceTier: "priority" })], "priority");
   fail(["--provider", "acpRegistry_factory_droid", "--model", "gpt-6-sol-fast", ...opt({ autonomy_level: "auto-high" }), "--user-named"], "-fast");
 });
 
 test("check: 顾问只做 review/design，点名专用模型须 --user-named", () => {
-  const gpt = ["--provider", "pi", "--model", "cliproxyapi/gpt-6.2-sol", ...opt({ thinking: "medium" })];
+  const gpt = ["--provider", "pi", "--model", "cliproxyapi/gpt-6.3-astra", ...opt({ thinking: "medium" })];
   fail([...gpt, "--role", "implementation"], "顾问");
   ok([...gpt, "--role", "review"]);
   ok([...gpt, "--role", "implementation", "--user-named"]);
@@ -118,9 +119,9 @@ test("check --caps-file: 选项按目录校验；Devin 暂缺档位时拒绝，�
 
 test("route-data: 两类池（用户定 2026-11-22）与固定档位", () => {
   eq(IMPLEMENTERS, ["glm-5.3-flash", "swe-2", "deepseek-v4.1-flash"]);
-  eq(ADVISORS, ["gpt-6.2-sol"]);
+  eq(ADVISORS, ["gpt-6.3-astra"]);
   const effort = Object.fromEntries(Object.entries(MODELS).map(([k, m]) => [k, m.effort]));
-  eq(effort, { "glm-5.3-flash": "high", "swe-2": "high", "deepseek-v4.1-flash": "medium", "gpt-6.2-sol": "medium", "opus-5.5": "medium", "grok-4.7": "medium" });
+  eq(effort, { "glm-5.3-flash": "high", "swe-2": "high", "deepseek-v4.1-flash": "medium", "gpt-6.3-astra": "medium", "opus-5.5": "medium", "grok-4.7": "medium" });
 });
 
 test("route-data: 首选入口（用户定 2026-11-04）：swe-2 只走 devin，opus 从 devin/droid 选，其余首选 pi", () => {
@@ -146,7 +147,9 @@ test("validateOptions / buildOptions", () => {
   const { providers } = loadProviders(CAPS_FILE);
   eq(validateOptions("acpRegistry_devin", "swe-2-high", { thought_level: "low" }, providers).length, 1);
   eq(buildOptions("glm-5.3-flash", MODELS["glm-5.3-flash"].entries[1], providers), { reasoning_effort: "high", autonomy_level: "auto-high" });
-  eq(buildOptions("gpt-6.2-sol", MODELS["gpt-6.2-sol"].entries[1], providers), { reasoningEffort: "medium" });
+  eq(buildOptions("gpt-6.3-astra", MODELS["gpt-6.3-astra"].entries[0], providers), { thinking: "medium" });
+  eq(buildOptions("gpt-6.3-astra", MODELS["gpt-6.3-astra"].entries[1], providers), { reasoningEffort: "medium" });
+  eq(validateOptions("codex", "gpt-6.3-astra", { reasoningEffort: "invalid" }, providers).length, 1);
 });
 
 // ============ 展开顺序 ============
@@ -156,7 +159,7 @@ const ids = (s) => s.map((i) => `${i.entry.provider}/${i.entry.id}`);
 test("expandRoute: 先排各模型首选入口，再排备用 harness；advisor 用尽顾问后递补实现池", () => {
   const impl = ["pi/cliproxyapi/glm-5.3-flash", "acpRegistry_devin/swe-2-high", "pi/cliproxyapi/deepseek-v4.1-flash", "acpRegistry_factory_droid/glm-5.3-flash", "acpRegistry_factory_droid/deepseek-v4.1-flash"];
   eq(ids(expandRoute("impl")), impl);
-  eq(ids(expandRoute("advisor")), ["pi/cliproxyapi/gpt-6.2-sol", "codex/gpt-6.2-sol", "acpRegistry_factory_droid/gpt-6.2-sol", ...impl]);
+  eq(ids(expandRoute("advisor")), ["pi/cliproxyapi/gpt-6.3-astra", "codex/gpt-6.3-astra", ...impl]);
   eq([...new Set(expandRoute("advisor").map((i) => i.via))], ["advisor", "fallback"]);
   for (const k of ["impl", "advisor"]) eq(expandRoute(k).some((i) => ["opus-5.5", "grok-4.7"].includes(i.modelKey)), false, k);
 });
@@ -165,16 +168,16 @@ test("expandRoute: 先排各模型首选入口，再排备用 harness；advisor 
 
 test("impl/advisor: 首选与 --exclude 递补", () => {
   eq(pickOf(select(["impl"])), "pi/cliproxyapi/glm-5.3-flash");
-  eq(pickOf(select(["advisor"])), "pi/cliproxyapi/gpt-6.2-sol");
+  eq(pickOf(select(["advisor"])), "pi/cliproxyapi/gpt-6.3-astra");
   eq(pickOf(select(["impl", "--exclude", "pi/cliproxyapi/glm-5.3-flash"])), "acpRegistry_devin/swe-2-high");
-  eq(pickOf(select(["advisor", "--exclude", "pi/cliproxyapi/gpt-6.2-sol"])), "codex/gpt-6.2-sol");
+  eq(pickOf(select(["advisor", "--exclude", "pi/cliproxyapi/gpt-6.3-astra"])), "codex/gpt-6.3-astra");
 });
 
 test("advisor: --exclude-model 排除顾问后从实现池递补，且不计入换路次数", () => {
-  const r = select(["advisor", "--exclude-model", "gpt-6.2-sol"]);
+  const r = select(["advisor", "--exclude-model", "gpt-6.3-astra"]);
   eq(pickOf(r), "pi/cliproxyapi/glm-5.3-flash");
   if (!r.stdout.includes("取自实现池")) throw new Error(r.stdout);
-  const out = JSON.parse(select(["advisor", "--exclude-model", "pi/cliproxyapi/gpt-6.2-sol", "--json"]).stdout);
+  const out = JSON.parse(select(["advisor", "--exclude-model", "pi/cliproxyapi/gpt-6.3-astra", "--json"]).stdout);
   eq([out.pick.modelKey, out.attempt], ["glm-5.3-flash", 1]);
   eq(select(["advisor", "--exclude-model", "nope"]).status, 2);
 });
@@ -223,7 +226,7 @@ test("impl: 无 caps-file 时 pi 读 pi --list-models、其余读 T3_CACHE_DIR �
     writeFileSync(join(dir, "pi.json"), JSON.stringify({ enabled: true, status: "ready", auth: { status: "authenticated" }, models: [{ slug: "commandcode/old" }] }));
     // 只替换假 CLI 的启动边界，用 Node 启动它；避免依赖 Windows 不支持的 shebang。
     const bin = join(dir, "fake-pi.mjs");
-    writeFileSync(bin, `if (process.argv[2] !== '--list-models') process.exit(2);\nconsole.log('provider model context\\ncliproxyapi glm-5.3-flash 500K\\ncliproxyapi gpt-6.2-sol 500K');\n`);
+    writeFileSync(bin, `if (process.argv[2] !== '--list-models') process.exit(2);\nconsole.log('provider model context\\ncliproxyapi glm-5.3-flash 500K\\ncliproxyapi gpt-6.3-astra 500K');\n`);
     const hook = join(dir, "launch-fixture.mjs");
     writeFileSync(hook, `
 import cp from 'node:child_process';
@@ -253,7 +256,7 @@ test("named: 点名模型按入口优先级出列，带固定档位", () => {
   try {
     eq(pickOf(run(["named", "opus", ...f.base])), "acpRegistry_devin/claude-opus-5-5-medium");
     eq(pickOf(run(["named", "grok-4.7", ...f.base])), "pi/cliproxyapi/grok-4.7");
-    eq(pickOf(run(["named", "gpt-6.2-sol", "--provider", "codex", ...f.base])), "codex/gpt-6.2-sol");
+    eq(pickOf(run(["named", "gpt-6.3-astra", "--provider", "codex", ...f.base])), "codex/gpt-6.3-astra");
     eq(JSON.parse(run(["named", "grok-4.7", "--json", ...f.base]).stdout).pick.target.options, { thinking: "medium" });
     eq(run(["named", "nope", ...f.base]).status, 2);
   } finally {

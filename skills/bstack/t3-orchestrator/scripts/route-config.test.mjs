@@ -41,13 +41,13 @@ test("覆盖模型字段、新增模型并替换两类池", () => {
       mine: { label: "Mine", effort: "high", entries: [{ provider: "pi", id: "x/mine" }] },
     },
     implementers: ["mine", "swe-2"],
-    advisors: ["gpt-6.2-sol", "opus-5.5"],
+    advisors: ["gpt-6.3-astra", "opus-5.5"],
     maxAttempts: 2,
   });
   assert.deepEqual(r.warnings, []);
   assert.equal(r.MODELS["glm-5.3-flash"].effort, "medium");
   assert.deepEqual(r.MODELS["glm-5.3-flash"].entries, DEFAULTS.MODELS["glm-5.3-flash"].entries);
-  assert.deepEqual([r.IMPLEMENTERS, r.ADVISORS, r.MAX_ATTEMPTS], [["mine", "swe-2"], ["gpt-6.2-sol", "opus-5.5"], 2]);
+  assert.deepEqual([r.IMPLEMENTERS, r.ADVISORS, r.MAX_ATTEMPTS], [["mine", "swe-2"], ["gpt-6.3-astra", "opus-5.5"], 2]);
 });
 
 test("不合法的部分报警告并沿用默认值", () => {
@@ -68,8 +68,8 @@ test("不合法的部分报警告并沿用默认值", () => {
 });
 
 test("同一模型不能同时在两池：从顾问池移除", () => {
-  const r = buildRouteData({ advisors: ["gpt-6.2-sol", "swe-2"] });
-  assert.deepEqual(r.ADVISORS, ["gpt-6.2-sol"]);
+  const r = buildRouteData({ advisors: ["gpt-6.3-astra", "swe-2"] });
+  assert.deepEqual(r.ADVISORS, ["gpt-6.3-astra"]);
   assert.ok(r.warnings.some((w) => w.includes("swe-2 同时在实现池")));
 });
 

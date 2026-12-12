@@ -6,34 +6,17 @@
    "displayName": "Pi",
    "models": [
     {
-     "id": "cliproxyapi/gpt-6.2-sol",
-     "label": "GPT 6.2 Sol (Devin)",
+     "id": "cliproxyapi/gpt-6.3-astra",
+     "label": "GPT 6.3 Astra",
      "options": [
       {
        "id": "thinking",
-       "label": "Thinking",
-       "type": "select",
-       "options": [
-        {
-         "id": "low",
-         "label": "Low"
-        },
-        {
-         "id": "medium",
-         "label": "Medium"
-        },
-        {
-         "id": "high",
-         "label": "High"
-        },
-        {
-         "id": "xhigh",
-         "label": "Extra High"
-        },
-        {
-         "id": "max",
-         "label": "Max"
-        }
+       "values": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
        ]
       }
      ]
@@ -119,39 +102,6 @@
      ]
     },
     {
-     "id": "cliproxyapi/gpt-6-astra",
-     "label": "GPT 6.0 Astra",
-     "options": [
-      {
-       "id": "thinking",
-       "label": "Thinking",
-       "type": "select",
-       "options": [
-        {
-         "id": "low",
-         "label": "Low"
-        },
-        {
-         "id": "medium",
-         "label": "Medium"
-        },
-        {
-         "id": "high",
-         "label": "High"
-        },
-        {
-         "id": "xhigh",
-         "label": "Extra High"
-        },
-        {
-         "id": "max",
-         "label": "Max"
-        }
-       ]
-      }
-     ]
-    },
-    {
      "id": "cliproxyapi/grok-4.6",
      "label": "Grok 4.6",
      "options": [
@@ -195,59 +145,35 @@
    "displayName": "Codex",
    "models": [
     {
-     "id": "gpt-6.2-sol",
-     "label": "GPT-6.2-Sol",
+     "id": "gpt-6.3-astra",
      "options": [
       {
        "id": "reasoningEffort",
-       "label": "Reasoning",
-       "type": "select",
-       "options": [
-        {
-         "id": "low",
-         "label": "Low",
-         "isDefault": true
-        },
-        {
-         "id": "medium",
-         "label": "Medium"
-        },
-        {
-         "id": "high",
-         "label": "High"
-        },
-        {
-         "id": "xhigh",
-         "label": "Extra High"
-        },
-        {
-         "id": "max",
-         "label": "Max"
-        },
-        {
-         "id": "ultra",
-         "label": "Ultra"
-        }
+       "values": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent"
        ],
-       "currentValue": "low"
+       "default": "medium"
       },
       {
        "id": "serviceTier",
-       "label": "Service Tier",
-       "type": "select",
-       "options": [
-        {
-         "id": "default",
-         "label": "Standard",
-         "isDefault": true
-        },
-        {
-         "id": "priority",
-         "label": "Fast",
-         "description": "2x speed, increased usage"
-        }
+       "values": [
+        "default",
+        "priority"
        ],
-       "currentValue": "default"
+       "default": "default"
+      },
+      {
+       "id": "cyberAccessProgram",
+       "values": [
+        "standard"
+       ],
+       "default": "standard"
       }
      ]
     }
@@ -424,70 +350,6 @@
     {
      "id": "claude-opus-5-5",
      "label": "Opus 5.5",
-     "options": [
-      {
-       "id": "autonomy_level",
-       "label": "Autonomy Level",
-       "description": "Which tool actions the agent may run without confirmation.",
-       "type": "select",
-       "options": [
-        {
-         "id": "normal",
-         "label": "Auto (Off)"
-        },
-        {
-         "id": "spec",
-         "label": "Spec"
-        },
-        {
-         "id": "auto-low",
-         "label": "Auto (Low)"
-        },
-        {
-         "id": "auto-medium",
-         "label": "Auto (Medium)"
-        },
-        {
-         "id": "auto-high",
-         "label": "Auto (High)"
-        }
-       ],
-       "currentValue": "auto-high"
-      },
-      {
-       "id": "reasoning_effort",
-       "label": "Reasoning Effort",
-       "description": "Controls how much thinking the model performs before responding. The available options depend on the selected model.",
-       "type": "select",
-       "options": [
-        {
-         "id": "low",
-         "label": "Low"
-        },
-        {
-         "id": "medium",
-         "label": "Medium"
-        },
-        {
-         "id": "high",
-         "label": "High"
-        },
-        {
-         "id": "xhigh",
-         "label": "Extra High"
-        },
-        {
-         "id": "max",
-         "label": "Max"
-        }
-       ],
-       "currentValue": "high"
-      }
-     ]
-    },
-    {
-     "id": "gpt-6.2-sol",
-     "label": "GPT-6.2 Sol",
      "options": [
       {
        "id": "autonomy_level",

@@ -1,14 +1,14 @@
 # 模型参考
 
-调研：2026-11-22。实时 ID 取 `orchestrator_capabilities`；池/档位/入口/`EFFORT_KEYS`/`PROVIDER_RULES` 见 [route-data.mjs](../scripts/route-data.mjs) 与 `route.mjs table`，覆盖见 [route-config.mjs](../scripts/route-config.mjs)。
+调研：2026-11-22，GPT 入口复核：2026-12-12。实时 ID 取 `orchestrator_capabilities`；池/档位/入口/`EFFORT_KEYS`/`PROVIDER_RULES` 见 [route-data.mjs](../scripts/route-data.mjs) 与 `route.mjs table`，覆盖见 [route-config.mjs](../scripts/route-config.mjs)。
 
 ## harness 与特性
 
 - `pi`：glm/deepseek/grok/gpt 首选，经 `~/.pi/agent/cliproxyapi.json` 切渠道；`opencode-go/*`/`commandcode/*`/`opendesign/*` 不进路由。
-- `codex`：gpt-6.2-sol 备用（仅 GPT），`serviceTier` 保 default。
+- `codex`：gpt-6.3-astra 备用（仅 GPT），`serviceTier` 保 default。
 - `acpRegistry_devin`：swe-2/opus 主入口，ID 自带档位后缀（`swe-2-high`/`claude-opus-5-5-medium`）。
 - `acpRegistry_factory_droid`：备用，无 SWE-2，需 ≥0.234.0（Factory-AI/factory#9）。
-- 特性：GLM 5.3 Flash 便宜多模态；SWE-2 看图、超长终端弱于 Opus；DeepSeek V4.1 Flash 便宜快弱视觉；GPT-6.2 Sol 顾问专用；Opus 5.5/Grok 4.7 限额点名（Grok 慢且输出多）；不进 `MODELS` 即禁用（如 GLM 5.3 非 flash 耗 token 无视觉及旧版）。
+- 特性：GLM 5.3 Flash 便宜多模态；SWE-2 看图、超长终端弱于 Opus；DeepSeek V4.1 Flash 便宜快弱视觉；GPT-6.3 Astra 固定 medium，顾问专用，依次走 Pi、Codex（Droid 未提供 reasoning_effort）；Opus 5.5/Grok 4.7 限额点名（Grok 慢且输出多）；不进 `MODELS` 即禁用（如 GLM 5.3 非 flash 耗 token 无视觉及旧版）。
 
 ## 夹具与更新
 

@@ -52,7 +52,10 @@ function parseArgs(argv) {
 
 function optionSpec(descriptors) {
   const spec = new Map();
-  for (const o of descriptors ?? []) spec.set(o.id, { type: o.type, values: o.options?.length ? new Set(o.options.map((v) => v.id)) : null });
+  for (const o of descriptors ?? []) {
+    const values = o.values ?? o.options?.map((v) => v.id);
+    spec.set(o.id, { type: o.type, values: values?.length ? new Set(values.map(String)) : null });
+  }
   return spec;
 }
 

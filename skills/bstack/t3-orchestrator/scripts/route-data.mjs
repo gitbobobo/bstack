@@ -29,7 +29,7 @@ export const EFFORT_KEYS = {
 };
 
 export const IMPLEMENTERS = ["glm-5.3-flash", "swe-2", "deepseek-v4.1-flash"];
-export const ADVISORS = ["gpt-6.2-sol"];
+export const ADVISORS = ["gpt-6.3-astra"];
 
 export const MODELS = {
   "glm-5.3-flash": {
@@ -54,13 +54,12 @@ export const MODELS = {
       { provider: "acpRegistry_factory_droid", id: "deepseek-v4.1-flash" },
     ],
   },
-  "gpt-6.2-sol": {
-    label: "GPT-6.2 Sol",
+  "gpt-6.3-astra": {
+    label: "GPT-6.3 Astra",
     effort: "medium",
     entries: [
-      { provider: "pi", id: "cliproxyapi/gpt-6.2-sol" },
-      { provider: "codex", id: "gpt-6.2-sol" },
-      { provider: "acpRegistry_factory_droid", id: "gpt-6.2-sol" },
+      { provider: "pi", id: "cliproxyapi/gpt-6.3-astra" },
+      { provider: "codex", id: "gpt-6.3-astra" },
     ],
   },
   // 以下仅用户点名（订阅额度受限，用户定 2026-11-17）
