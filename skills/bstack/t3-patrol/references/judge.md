@@ -9,14 +9,17 @@
 
 ## 1. 判据
 - **PR（prHealth）**：HEAD pending 或 headAt 后无结论未超 `reviewWaitMinutes` = 审查在途；`(stale)` 或 `failChecks` 非空且停 = 未处理结论；HEAD 审查与检查全 success = 已收敛；`(health-unavailable)` 见 [核不到 PR 实况](snapshot.md#核不到-pr-实况)。
-- **进展**：`lastActivityAt`/`evidence.activity` 最新非 user/reasoning 近期有实质进展 = `none`。
+- **进展**：仅活跃 run 近期有实质进展取 `none`；已停的看最后实质回复，跳过未启动就取消的排队通知。
 - **交接目标**：`handoffTarget.hasWorkActivity` 仅唤醒，须 tail 证本段命令/改动/验证才 `handoffResolve`+`closeout(outcome:"accepted")`。
-- **结案**：待 settle、缺收尾证据或拟发核验指令，先按 [结案门槛](handoff.md#结案门槛) 区分补读与补做。
+- **结案**：待 settle、缺收尾证据或拟发核验指令，按 [结案门槛](handoff.md#结案门槛) 区分补读与补做；来源问题权限不足或缺回读按[跨环境核单](handoff.md#跨环境核单) 写 `issueReview`。
 
 ## 2. 选主动作
-先按 [命名](naming.md) 核命名（rename 主动作 `none`）。maintenance 依次判：
-1. `openPrIdle`：核 `prHealth` 与完整回复，确认本线 PR 已收敛、已交回待合并（含撤销残留排队通知致 `cancelled`）→ `send` 原样发 `maintenanceFinishMessage`。
-2. 否则走 A，再核 `mergedIdle`/`pendingHandoff`：读完整收尾（截断用 `commands.evidence` 补读）；有提示词与下一站或已在队走 [交接](handoff.md)，接手后按 `accepted`、明确无后续按 `no-followup` 走结案门槛。未收尾、缺交接提示词或存疑取 `none` 设 `recheckMinutes`，止此。
+先按 [命名](naming.md) 核命名（可与主动作并列）。**交回优先**：maintenance 的 `openPrIdle`/`baselineReview` 与纳管停驻 open PR 先核本线归属、当前 HEAD 审查通过、无 blocker、完整回复已交回待合并。「跟进到收敛」「合并需授权」属交回；用户明确暂停或禁止合并则保留。
+- 检查通过 → `send` 原样发 `maintenanceFinishMessage`。
+- 仅基线失败 → `baselineEvidence` 写 HEAD、逐项失败出处和目标分支对照，证实与本次改动无关才发同一指令。收尾负责同步基线、重跑门禁；不能凭自称无关放行。
+
+未命中交回时，maintenance 依次判：
+先走 A，排除故障后再核 `mergedIdle`/`pendingHandoff`：读完整收尾（截断用 `commands.evidence` 补读）；有提示词与下一站或已在队走 [交接](handoff.md)，接手后按 `accepted`、明确无后续按 `no-followup` 走结案门槛。未收尾、缺交接提示词或存疑取 `none` 设 `recheckMinutes`，止此。
 
 纳管交付按 B→C 首命中。
 
@@ -42,9 +45,9 @@ failed/interrupted/非用户 cancelled/queued 超 `queuedMinutes`/running 久无
 - `link-pr`：等审查未关联 PR → `link_pull_request`+`watch_pull_request` 重读继续
 - `review-result`：未处理结论且停 → 写 HEAD/出处，重读按 `pr-review-loop` 继续
 - `review-timeout`：pending 超 `reviewWaitMinutes` → 核 HEAD 检查与重试上限，达放弃记「审查者缺席」再核收尾
+- `finish`（已收敛无缺项）→ 原样发 `maintenanceFinishMessage`
 - `verify-bg`：未结 PR 停驻超时/门禁无结论 → 有进展 `none`；否则核日志/退出码/进程/锁与下次唤醒
 - `none`：审查在途未超时/等已入账交接 → 写 `waitFor`（排队/阻塞交接 `recheckMinutes:180`）
-- `finish`（已收敛无缺项）→ 原样发 `maintenanceFinishMessage`
 - `closeout`：无 PR 或已合并无收尾汇报但自称完成 → 核原任务硬条件，走结案门槛。
 - `idle-question`：停超 `idleQuestionMinutes` 在问且余不适用 → `needsUser`（选项/默认/依据）
 - `push`：open 自称等待不合上表 → 指明未完步骤推继续；无法定下步记 `blocker`

@@ -390,6 +390,21 @@ async function handoffTargetOf(h, reachableIds, localEnvId) {
   }
 }
 
+// 只筛研判候选。检查失败是否仅来自基线，需结合交回全文另证。
+export function maintenancePrGate(health, count) {
+  if (!count || health.length !== count || health.some((h) =>
+    h.pendingChecks > 0 || h.checks?.some((c) => c.state === "pending") ||
+    (!h.checks?.length && !(h.reviewsOnHead > 0)) || /REQUEST_CHANGES|CHANGES_REQUESTED/i.test(h.headReview?.state ?? "")
+  )) return {};
+  const failed = health.filter((h) => h.failChecks?.length || h.checks?.some((c) => c.state === "failure"));
+  if (failed.length) {
+    const approved = (h) => h.head && (/^APPROVE[D]?$/i.test(h.headReview?.state ?? "") ||
+      h.checks?.some((c) => c.state === "success" && /代码审查|code[-_ ]?review/i.test(c.name)));
+    return failed.every(approved) ? { baselineReview: true } : {};
+  }
+  return { openPrIdle: true };
+}
+
 async function snapshotEnv(env, ctx) {
   const now = Date.now();
   const envArg = env.isLocal ? null : env.environmentId;
@@ -435,10 +450,8 @@ async function snapshotEnv(env, ctx) {
           };
         })).filter(Boolean)
       : [];
-    const openPrIdle = Boolean(
-      !LIVE.has(t.status) && openPrs.length && maintPrHealth.length === openPrs.length
-      && maintPrHealth.every((h) => !(h.failChecks?.length) && !(h.pendingChecks?.length) && ((h.checks?.length ?? 0) > 0 || (h.reviewsOnHead?.length ?? 0) > 0)),
-    );
+    const gate = maintenancePrGate(maintPrHealth, openPrs.length);
+    const reviewIdle = gate.openPrIdle || gate.baselineReview;
     const openPrTags = openPrs.map((p) => `${p.repository}#${p.number}:${p.state}${p.watching === false ? "(unwatched)" : ""}`);
     const pendingHandoff = ctx.state.pendingHandoffs.find((h) => h.sourceEnvironmentId === env.environmentId && h.sourceThreadId === t.threadId) ?? null;
     const hold = ctx.state.threads[threadKey(env.environmentId, t.threadId)] ?? null;
@@ -446,13 +459,13 @@ async function snapshotEnv(env, ctx) {
       id: t.threadId, title: clip(t.title, 80), link: t.link, status: t.status, scope: "maintenance",
       ...(t.latestRunId ? { latestRunId: t.latestRunId } : {}),
       ...(mergedIdle ? { mergedIdle: true, prs: mergedPrs } : {}),
-      ...(openPrIdle ? { openPrIdle: true, prs: openPrTags, prHealth: maintPrHealth } : {}),
+      ...(reviewIdle ? { ...gate, prs: openPrTags, prHealth: maintPrHealth } : {}),
       ...(pendingHandoff ? { pendingHandoff } : {}),
       ...(hold ? { hold } : {}),
       ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
       ...naming, ...health,
     };
-    if (health.fault || naming.needsRename || health.error || mergedIdle || openPrIdle || pendingHandoff) maintenance.push(item);
+    if (health.fault || naming.needsRename || health.error || mergedIdle || reviewIdle || pendingHandoff) maintenance.push(item);
     patrolExcluded.push({ id: item.id, title: item.title, link: item.link, reason: "无派出或交接目标台账" });
     idleStates.set(t.threadId, idle);
     return null;
@@ -565,7 +578,7 @@ function finalizeEnv(raw, ctx, { targetBySource, envCapacityById }) {
     const updatedMs = Date.parse(m.updatedAt ?? "") || 0;
     const handoffWake = Boolean(handoffTarget?.hasWorkActivity || handoffTargetPoolReady || pendingHandoff?.needsUser);
     const heldMerged = Boolean(
-      (m.mergedIdle || m.openPrIdle || pendingHandoff) && !m.fault && !m.needsRename && !m.error && !handoffWake
+      (m.mergedIdle || m.baselineReview || pendingHandoff) && !m.openPrIdle && !m.fault && !m.needsRename && !m.error && !handoffWake
       && m.hold?.recheckAt && Date.parse(m.hold.recheckAt) > now
       && sinceMs !== null && updatedMs <= sinceMs,
     );

@@ -1,13 +1,40 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { runCalls } from "./patrol-batch.mjs";
-import { deviceRequestBlock, deviceCheckMessage, judgeBatches, judgeInput, mergeDecisions, packOf, reportOf, reviewLine, settleGuard } from "./patrol-round.mjs";
+import { maintenancePrGate } from "./patrol-snapshot.mjs";
+import { requireReceipts, deviceRequestBlock, deviceCheckMessage, judgeBatches, judgeInput, mergeDecisions, packOf, reportOf, reviewLine, settleGuard } from "./patrol-round.mjs";
+
+test("维护收尾分开待审、纯 review、基线待核；计数字段是数字", () => {
+  const review = { name: "代码审查", state: "success" };
+  const failed = { head: "abc1234567", checks: [review, { name: "pr-check", state: "failure" }], failChecks: ["pr-check"], pendingChecks: 0 };
+  assert.deepEqual(maintenancePrGate([failed], 1), { baselineReview: true });
+  for (const patch of [{ pendingChecks: 1 }, { checks: failed.checks.slice(1) }, { headReview: { state: "CHANGES_REQUESTED" } }]) {
+    assert.deepEqual(maintenancePrGate([{ ...failed, ...patch }], 1), {});
+  }
+  assert.deepEqual(maintenancePrGate([failed], 2), {});
+  assert.deepEqual(maintenancePrGate([{ reviewsOnHead: 1, pendingChecks: 0 }], 1), { openPrIdle: true });
+  assert.deepEqual(maintenancePrGate([{ checks: [review], pendingChecks: 1 }], 1), {});
+});
+
+test("执行中断不能用计划冒充回执推进水位，明确失败可记账", () => {
+  const d = { calls: [{}, {}], results: [{ ok: true }] };
+  assert.throws(() => requireReceipts([d]), /缺执行回执/);
+  d.results.push({ ok: false, error: "offline" });
+  d.calls[0].args = { threadId: "target" };
+  assert.throws(() => requireReceipts([d]), /缺执行回执/);
+  d.results[0].verified = "running";
+  requireReceipts([d]);
+  assert.throws(() => requireReceipts([{ handoff: {} }]), /缺执行回执/);
+  requireReceipts([{ handoffResolve: {}, handoffDeferred: true }]);
+});
 
 test("设备单项核验：已有证据、待补读或已经发过就阻断，重新开设备才重查", () => {
   const ev = { activity: [], deviceCheck: { verified: false } };
   assert.equal(deviceRequestBlock(ev), null);
   assert.ok(deviceRequestBlock({ deviceCheck: { verified: true, evidenceRef: "pos 1350" } }));
   assert.ok(deviceRequestBlock({ deviceCheck: { needsReadback: true, reason: "截断" } }));
+  ev.activity.push({ pos: 0, type: "user_message", text: "【巡检】收结前核查设备锁：复用本线最后一次无参 device_list" });
+  assert.equal(deviceRequestBlock(ev), null);
   ev.activity.push({ pos: 1, type: "user_message", text: deviceCheckMessage });
   assert.ok(deviceRequestBlock(ev));
   ev.activity.push({ pos: 2, type: "dynamic_tool", title: "mcp__t3-code__device_open" });
@@ -172,6 +199,10 @@ test("维护按快照与台账约束工具、目标和交接，研判自报权�
   assert.throws(() => check({ threadId: "merged-user", calls: [mergedCleanupSend, mergedDeviceSend] }), /合成一条消息/);
   check({ threadId: "merged-user", action: "send", recoveryEvidence: "", calls: [mergedIssueCloseoutSend] });
   check({ threadId: "open-pr-user", action: "send", recoveryEvidence: "", calls: [openPrFinishSend] });
+  env.maintenance.push({ id: "baseline", baselineReview: true });
+  const baseline = { threadId: "baseline", calls: [{ ...openPrFinishSend, args: { ...openPrFinishSend.args, threadId: "baseline" } }] };
+  assert.throws(() => check(baseline), /maintenance/);
+  check({ ...baseline, baselineEvidence: "HEAD 审查通过，失败只在目标已删的文件" });
   check({
     threadId: "merged-user", action: "handoff", recoveryEvidence: "",
     handoff: { sourceEnvironmentId: "e1", sourceThreadId: "merged-user", targetEnvironmentId: "e2", task: "下一站 Mac mini" },

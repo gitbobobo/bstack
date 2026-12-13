@@ -10,13 +10,13 @@ description: 巡检线程命名、故障与已收敛/已合并收尾，推进巡
 
 ### 权限边界
 授权唯一出处：
-- **维护**：全未结业务线（含自建）查命名、故障与收尾；失当改名，取证确认故障原线恢复回读；本线 open PR 审查与检查已收敛且代理交回待合并的发固定收尾指令（`$pr-finish`）；PR 已合并的读完整收尾——给出明确下一站与交接提示词的入待交接队列（目标接手、工作树已留壳并核设备锁后 settle），确认无后续项的核来源 issue 已置完成（有来源 issue 时）、工作树已留壳并核设备锁后 settle（补做限一条对应固定消息）；其余健康/暂停/未收尾/缺交接提示词留给用户不动。
+- **维护**：全未结业务线（含自建）查命名、故障与收尾；失当改名，取证确认故障原线恢复回读；本线 open PR 审查已收敛、代理交回待合并且检查通过或仅余已证实的基线失败，发固定收尾指令（`$pr-finish`）；PR 已合并的读完整收尾——给出明确下一站与交接提示词的入待交接队列（目标接手、工作树已留壳并核设备锁后 settle），确认无后续项的核来源 issue 已置完成（有来源 issue 时）、工作树已留壳并核设备锁后 settle（补做限一条对应固定消息）；其余健康/暂停/未收尾/缺交接提示词留给用户不动。
 - **交付**：仅派活 launched 与巡检交接目标（PR/容量/审查回执非授权）；以下仅限纳管交付。
 - **代答**：代答原任务提交/推/建 PR/复审/收尾与合本线 PR（含「收敛即交回」「未授权合并」）；合他人 PR/删数据/动生产/直推强推主分支交用户。
 - **验收豁免**：缺人工/实体设备验收以审查+自动化替代，写「按巡检授权豁免人工/实体设备验收」、替代证据与未测项，核余项（非 needsUser）。
 - **发布择时**：必交仅剩部署/发布/分发/通知用户→不入交接不问用户，令来源 issue 协作区（`summary`，不发公开评论）写「发布由用户择时进行」及未做操作、关单并将工作流状态置已完成（`done`）回读后 settle。
 - **技术归属**：归实现线与顾问，推 [收敛](references/convergence.md)；轮次与分歧非 needsUser。
-- **产出**：仅消息/监听/命名/交接/状态/派活（排障/量资源/回收归目标）；技能与提示词只读，缺口记「建议改技能」。凭据进程内用只报认证结果；非 ASCII 请求体写 UTF-8 无 BOM 文件。
+- **产出**：仅消息/监听/命名/交接/状态/派活与已获授权的[跨环境核单](references/handoff.md#跨环境核单)（排障/量资源/回收归目标）；技能与提示词只读，缺口记「建议改技能」。凭据进程内用只报认证结果；非 ASCII 请求体写 UTF-8 无 BOM 文件。
 
 ## 1. 开局
 `node <P>/patrol-round.mjs start > /tmp/t3-patrol-pack.json`（缺 currentThreadId 补 `--self <id>`；退出码 2 仅报阻塞「巡检需在 ACP 类 harness 或 pi 上运行」；派活启用时同步将各仓已关闭仍为 `todo`/`in_progress` 的 Fast Ship 问题置 `done`，`dry-run` 只查）。后续 review/run/finish 必传 `--dir "$DIR"`；`subagentModelSelection`（研判/补货 low）与 `modelSelection`（实现/交接/恢复 medium）禁混用；warnings→「例行复核」（含「设备对照」走 [设备对照](references/snapshot.md#设备对照)），errors→「阻塞」，unreachable/带 error 跳过记一笔。
@@ -30,8 +30,8 @@ description: 巡检线程命名、故障与已收敛/已合并收尾，推进巡
 - 记 taskId/启动时间，派完即停等唤醒（禁读脚本/jq/预跑 capacity 或 `--dry-run`，唤醒不发进度）。研判超 5min 或临近时限 `task_cancel` 记「研判未完成」。补货不等，汇报后唤醒只回一行入库结果。
 
 ## 3. 审批与 4. 执行
-1. `node <P>/patrol-round.mjs review --dir "$DIR" <已产出 out…>`：审 `$DIR/decisions.json` 与待发全文并直接改（留一句理由）：越权交用户或删；needsUser 仅留用户授权/产品取舍/互斥要求/无法映射到环境的交接目标（无序多端的接力顺序由出队按空位自动决定、纳管线缺交接提示词令来源线补，均不属 needsUser）；跨线冲突合并排序；settle 仅走 run，核收尾全文（`no-followup` 必有完整收尾确认无后续段，截断即补读）、来源 issue 完成态（带来源 issue 的 `no-followup`/`release-deferred` 须确认已置 `done`）、工作树已留壳（保留待 GC 不算已回收）与 [结案门槛](references/handoff.md#结案门槛) 双证；按门槛区分证据未读全与实际未做：前者补读，后者合成一条指令；同一目标本轮最多一条收尾消息；缺输出记「研判未完成」不补取证。
-2. `node <P>/patrol-round.mjs run --dir "$DIR"`：设备核验被拦先按 [结案门槛](references/handoff.md#结案门槛) 用原回执重判，证齐本轮改 settle；其余失败走 [恢复](references/recovery.md)；补救置 `results[i]=null` 重跑一次，仍败记阻塞与恢复条件。用语凭证据：已发送/排队（有 messageId/runId 未启）、已启动，执行待验证（running 或未证动作）、已执行/已完成（下轮见动作证据）。
+1. `node <P>/patrol-round.mjs review --dir "$DIR" <已产出 out…>`：审 `$DIR/decisions.json` 与待发全文并直接改（留一句理由）：逐条复核 `baselineReview` 的 HEAD、失败归因与交回依据；`issueReview` 或远端关单权限阻塞先走[跨环境核单](references/handoff.md#跨环境核单)，将回读与改判写回原决策；越权交用户或删；needsUser 仅留用户授权/产品取舍/互斥要求/无法映射到环境的交接目标（无序多端的接力顺序由出队按空位自动决定、纳管线缺交接提示词令来源线补，均不属 needsUser）；跨线冲突合并排序；settle 仅走 run，核收尾全文（`no-followup` 必有完整收尾确认无后续段，截断即补读）、来源 issue 完成态（带来源 issue 的 `no-followup`/`release-deferred` 须确认已置 `done`）、工作树已留壳（保留待 GC 不算已回收）与 [结案门槛](references/handoff.md#结案门槛) 双证；按门槛区分证据未读全与实际未做：前者补读，后者合成一条指令；同一目标本轮最多一条收尾消息；缺输出记「研判未完成」不补取证。
+2. `node <P>/patrol-round.mjs run --dir "$DIR"`（工具超时给 300 秒）：设备核验被拦先按 [结案门槛](references/handoff.md#结案门槛) 用原回执重判，证齐本轮改 settle；其余失败走 [恢复](references/recovery.md)；补救置 `results[i]=null` 重跑一次，仍败记阻塞与恢复条件。中断按原目录核对 `results` 与目标活动，已送达的补录回执，投递不明记失败留查，只续跑确认未执行项；保留原调用顺序和成功回执，不重做 review。每条调用有回执再派活。用语凭证据：已发送/排队（有 messageId/runId 未启）、已启动，执行待验证（running 或未证动作）、已执行/已完成（下轮见动作证据）。
 
 ## 5. 派活与 6. 记账汇报
 `dispatch.enabled` 假或固定模型额度未恢复→暂缓建线记原因，直跑 finish（无 `--dispatch`）。否则单命令（mode:auto 禁先 `--dry-run`，勿手工 t3_thread_read，勿 `&&` 短路 finish）：

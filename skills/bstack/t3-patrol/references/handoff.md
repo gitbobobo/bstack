@@ -22,12 +22,17 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 
 ## 结案门槛
 `t3_thread_organize(action:"settle")` 必填 `closeout:{outcome,evidenceRef,deviceRef}`（缺项留线）：
-- `no-followup`：原任务与交付回执证无必交段；`accepted`：后续段实际接手活动（在队同写 `handoffResolve`）；`cancelled`/`release-deferred`：撤销或「发布择时」回报（在队 `handoffResolve` 用 cancelled 同证据）；`deviceRef`：下节核实，与交接互不替代。
+- `no-followup`：原任务与交付回执证无必交段；`accepted`：后续段实际接手活动（在队同写 `handoffResolve`）；`cancelled`/`release-deferred`：撤销或「发布择时」回报（在队 `handoffResolve` 用 cancelled 同证据）；`deviceRef`：按「一次补齐」核实，与交接互不替代。
 - **绑定工作树**：有链接树须已按 `$git-prefs` 清空留壳并删本地分支（保留待 GC 不算）。
 - **来源 issue**：`no-followup`/`release-deferred` 须确认已挂合并 PR、关单并回读工作流 `done`（有来源时）；`accepted` 保持进行中。
+
+### 跨环境核单
+目标环境 Fast Ship 401、40301（API Key 不可关单）、缺工具或称已完成却未回读：子代理写 `issueReview`（项目、来源 issue UUID 或编号、合并 PR、缺项及错误），同时判其余门槛。主巡检审批时：
+1. 用巡检机 Fast Ship MCP 按原任务核项目、问题与 PR，`fastship_get_issue` 分读 `pull_requests/state/workflow_status`。编号须先定位唯一 UUID。已齐直接用新证据重判。
+2. 仅在原任务明确授权相应操作、全需求落地且无必交段时，按缺项补挂、关单、置 done，再回读三项；关单须有用户明确授权。记录编号、读回值及时间，齐则当轮重判 settle。仍缺权限或授权只报具体缺项与所需操作，保留线程；目标端独立的留壳、核锁照走。凭据留在各自环境。
 
 ### 一次补齐
 合看原收尾全文与后续补充回执；核设备、补关单等短回复不替代原交接。逐项分流：
 1. **已有证据**：仅信本线无过滤 `device_list` 成功 `open:[]` 且之后无新开或在途操作。`deviceCheck.verified` → 复用 `evidenceRef` 作 `deviceRef`。全齐当轮 settle，在队同写 `handoffResolve`。
-2. **待补读**：`needsReadback`、缺设备证据或回复称已核却未验证，先用 `commands.evidence --devices` 补读尾部（不传 `--after`）。仍截断、在途或同一核验已发且无新开 → 留线记 `blocker`、原位置与恢复条件，不重发也不放行。
-3. **待补做**：合并全部可执行缺项，`action:"send"` 只发一条。按首个缺项选覆盖余项的固定消息：来源问题 `maintenanceIssueCloseoutMessage` → 留壳 `maintenanceCleanupMessage` → 仅缺设备 `maintenanceDeviceCheckMessage`（无回执、非全量、仍占或之后新开）。纳管线另有必交事项时一并写入。`waitFor` 列全缺项；已建线的接手记录保留到结案再销账；撤销或队外接手及时销账以免重复建线。
+2. **待补读**：`needsReadback`、缺设备证据或回复称已核却未验证，先用 `commands.evidence --devices` 补读尾部（不传 `--after`）。仍截断、在途或已发要求实际调用的单项核验且无新开 → 留线记 `blocker`、原位置与恢复条件，不重发也不放行。
+3. **待补做**：合并全部可执行缺项，`action:"send"` 只发一条。按首个缺项选覆盖余项的固定消息：来源问题 `maintenanceIssueCloseoutMessage` → 留壳 `maintenanceCleanupMessage` → 仅缺设备 `maintenanceDeviceCheckMessage`（无回执、非全量、仍占或之后新开时实查一次；旧指令允许复用不算实查）。纳管线另有必交事项时一并写入。`waitFor` 列全缺项；已建线的接手记录保留到结案再销账；撤销或队外接手及时销账以免重复建线。

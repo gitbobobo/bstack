@@ -8,14 +8,14 @@
 //   node patrol-round.mjs review <judge-N.out.json …> [--dir <目录>]
 //       合并研判结果到 <dir>/decisions.json，输出一行一条的审批表；主代理改 decisions.json 即可否决或修改。
 //   node patrol-round.mjs run [--dir <目录>]
-//       执行 decisions.json：交接入账/销账，calls 逐条调用并回读（消息用快退避等待对应 run 启动，最多 2 分钟；改名、settle 核状态）。
-//       重跑只补跑没有成功结果的调用，改过失败项的 calls 后再跑一次即可补救。
+//       执行 decisions.json：交接入账/销账，calls 逐条调用并回读（消息用快退避等待对应 run 启动，默认最多 30 秒；改名、settle 核状态）。
+//       每次写后落盘，重跑只补缺失调用与回读；失败核实后置对应 results[i]=null。
 //   node patrol-round.mjs finish [--dispatch <dispatch-queue 输出>] [--dir <目录>]
 //       写线程状态表与本轮记账，stdout 输出报告骨架（Markdown）。
 // 研判结果（每项一条线程）：{ environmentId, threadId, link, title, kind, action, summary, calls?, handoff?, handoffResolve?,
 //   closeout?, waitFor?, recheckMinutes?, needsUser?, blocker? }，格式见 references/judge.md。
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { call, connect, hasSession, NO_SESSION, pool } from "./t3-mcp.mjs";
@@ -91,11 +91,11 @@ export function packOf(snap, { dir, batches, watch = [], dispatch, issueSync = n
 
 export const recoveryMessage = "【巡检恢复】请在原工作区核对已有工作，恢复到故障前的中断点，保留排队中的用户指令。本次维护只核验恢复情况。";
 const deviceStep = "复用本线最后一次无参 device_list 的 open=[] 回执（之后无新开或在途操作）；否则调用无参 device_list，仅有 open 时逐个按 hostId/deviceId 执行 device_close（Simlock/EAS 传 shutdown:true）并复查。回报 open 与失败项。";
-export const deviceCheckMessage = "【巡检】收结前核查设备锁：" + deviceStep + "只核设备，不等确认。";
+export const deviceCheckMessage = "【巡检】收结前核查设备锁：巡检未读到有效回执，本次请实际调用无参 device_list，若有 open 则逐个按 hostId/deviceId 执行 device_close（Simlock/EAS 传 shutdown:true）并复查。回报 open 与失败项，只核设备，不等确认。";
 const cleanupStep = "若仍绑定未留壳的链接树，核实工作区干净、改动已合入且无他用后，按 `$git-prefs` 在当前树根运行 `empty-worktree.mjs` 留壳并删本地分支。";
 export const cleanupMessage = "【巡检】收结前回收当前工作树：" + cleanupStep + deviceStep + "只处理以上事项，不等确认。";
 export const issueCloseoutMessage = "【巡检】收结前核对来源问题状态：按 `$pr-finish` 在全需求落地时补挂合并 PR、关单并将工作流置 done，回读确认；仍有必交段则保持进行中并说明。" + cleanupStep + deviceStep + "一次回报问题状态、回收结果和设备锁，只处理以上事项，不等确认。";
-export const finishMessage = "【巡检】PR 已收敛，请使用 `$pr-finish` 一次完成收尾，合并后回报交接、问题状态、工作树回收和设备锁。" + deviceStep + "不要等我确认。";
+export const finishMessage = "【巡检】本线 PR 审查已收敛，请按 `$pr-finish` 整合并清基线；复核当前 HEAD，必需检查通过且无 blocker 才合并，否则回报阻塞。合并后回报交接、问题状态、工作树回收和设备锁。" + deviceStep + "不要等我确认。";
 
 const QUEUED_STATUS = new Set(["preparing", "queued", "starting"]);
 const LIVE_STATUS = new Set(["preparing", "queued", "starting", "running", "waiting"]);
@@ -191,7 +191,7 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
     items, out,
     ...(batch.items.some((i) => i.kind === "maintenance") ? { maintenanceRecoveryMessage: recoveryMessage } : {}),
     ...(batch.items.some(isSettleCandidate) ? { maintenanceDeviceCheckMessage: deviceCheckMessage, maintenanceCleanupMessage: cleanupMessage, maintenanceIssueCloseoutMessage: issueCloseoutMessage } : {}),
-    ...(batch.items.some((i) => i.openPrIdle || i.kind === "hot") ? { maintenanceFinishMessage: finishMessage } : {}),
+    ...(batch.items.some((i) => i.openPrIdle || i.baselineReview || i.kind === "hot") ? { maintenanceFinishMessage: finishMessage } : {}),
     commands: {
       evidence: `node ${join(SCRIPTS, "patrol-evidence.mjs")} --thread <threadId>@${batch.environmentId} [--pr <owner/repo#N>@<PR URL>] [--after <position>] [--queue] [--devices]`,
     },
@@ -240,7 +240,7 @@ export function validateMaintenance(snap, decisions, managed = managedKeys()) {
       if (item.needsRename && c.tool === "t3_thread_update" && c.args.action === "rename" && hasRef(c.args.title)) continue;
       if (canCloseOrHandoff(item) && d.action === "settle" && isSettle(c) && maintenanceCloseoutOutcomes.has(d.closeout?.outcome) && hasRef(d.closeout?.evidenceRef) && hasRef(d.closeout?.deviceRef)) continue;
       if (canCloseOrHandoff(item) && d.action === "send" && c.tool === "t3_thread_send" && [deviceCheckMessage, cleanupMessage, issueCloseoutMessage].includes(c.args.message) && isAllowedSendArgs(c.args)) continue;
-      if (item.openPrIdle && d.action === "send" && c.tool === "t3_thread_send" && c.args.message === finishMessage && isAllowedSendArgs(c.args)) continue;
+      if ((item.openPrIdle || (item.baselineReview && hasRef(d.baselineEvidence))) && d.action === "send" && c.tool === "t3_thread_send" && c.args.message === finishMessage && isAllowedSendArgs(c.args)) continue;
       if (c.tool === "t3_thread_send" && (c.args.message !== recoveryMessage || !isAllowedSendArgs(c.args))) throw new Error("maintenance 续跑只允许研判输入中的恢复、收尾、工作树回收、来源问题核对或设备锁核验消息");
       if (item.fault && ["send", "interrupt"].includes(d.action) && hasRef(d.recoveryEvidence) && ["t3_thread_interrupt", "t3_thread_send"].includes(c.tool)) continue;
       throw new Error("maintenance 只允许命名、有证据的故障恢复、已收敛 PR 收尾或已合并收尾结案/交接");
@@ -253,7 +253,7 @@ export function deviceRequestBlock(ev) {
   const check = ev.deviceCheck;
   if (!check || check.needsReadback) return ev.error ?? check?.reason ?? "需补读设备锁证据";
   if (check.verified) return "已有设备锁证据，改核结案：" + check.evidenceRef;
-  const prior = ev.activity?.findLast((i) => i.type === "user_message" && i.text?.startsWith("【巡检】收结前核查设备锁"));
+  const prior = ev.activity?.findLast((i) => i.type === "user_message" && i.text?.startsWith("【巡检】收结前核查设备锁：巡检未读到有效回执"));
   if (prior && !ev.activity.some((i) => i.pos > prior.pos && i.type === "dynamic_tool" && /(?:^|__)device_open$/.test(i.title))) {
     return "已请求核验且未见新开设备，核对原回执或记录阻塞";
   }
@@ -262,7 +262,7 @@ export function deviceRequestBlock(ev) {
 
 export async function refreshRecovery(snap, d, read = call) {
   const item = snap.environments.find((e) => e.environmentId === d.environmentId)?.maintenance?.find((m) => m.id === d.threadId);
-  const pendingCalls = (d.calls ?? []).filter((c, i) => !d.results?.[i]?.ok && c.tool !== "t3_thread_update");
+  const pendingCalls = (d.calls ?? []).filter((c, i) => !d.results?.[i] && c.tool !== "t3_thread_update");
   if (!item || !pendingCalls.length) return;
   const scope = { environmentId: d.environmentId };
   const r = await read("t3_thread_read", { ...scope, threadId: d.threadId, limit: 1, maxCharsPerItem: 1 });
@@ -296,6 +296,8 @@ export const reviewLine = (d) => [
     ...(d.calls ?? []).map((c) => `${c.tool}${c.args?.title ? `「${c.args.title}」` : ""}`),
     d.handoff ? `交接：→${d.handoff.targetEnvironmentId ?? (d.handoff.candidates?.map((c) => c.label ?? c.targetEnvironmentId).join("/") || "待定")}${d.handoff.launch ? ` 建线「${d.handoff.launch.title ?? ""}」` : d.handoff.candidates?.length ? ` 候选 ${d.handoff.candidates.length} 台` : ""}${d.handoff.needsUser ? "（待确认）" : ""}` : "",
     d.handoffResolve ? `销账：${d.handoffResolve.outcome}` : "",
+    d.baselineEvidence ? "基线依据：" + d.baselineEvidence : "",
+    d.issueReview ? "主巡检核单：" + d.issueReview : "",
     d.closeout ? `结案：${JSON.stringify(d.closeout)}` : "",
     d.needsUser ? `需要你决定：${d.needsUser}` : "", d.blocker ? `阻塞：${d.blocker}` : ""].filter(Boolean).join("｜"),
   ...(d.calls ?? []).flatMap((c) => c.args?.message ? [`  待发全文：${c.args.message}`] : []),
@@ -326,7 +328,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const STARTED = new Set(["starting", "running", "completed", "failed", "interrupted", "cancelled"]);
 const CUSTOM_VERIFY_STEP = process.env.T3_PATROL_VERIFY_STEP_MS !== undefined ? Number(process.env.T3_PATROL_VERIFY_STEP_MS) : null;
 const VERIFY_BACKOFF = [1500, 2500, 4000, 5000];
-const VERIFY_MAX = Number(process.env.T3_PATROL_VERIFY_MAX_MS ?? 120000);
+const VERIFY_MAX = Number(process.env.T3_PATROL_VERIFY_MAX_MS ?? 30000);
+
+export function requireReceipts(decisions) {
+  for (const d of decisions) {
+    const missing = d.calls?.some((c, i) => {
+      const r = d.results?.[i];
+      return typeof r?.ok !== "boolean" || (r.ok && c.args?.threadId && !r.verified);
+    });
+    if (missing || ((d.handoff || d.handoffResolve) && !d.handoffDone && !d.handoffDeferred)) {
+      throw new Error(`${d.title ?? d.threadId} 缺执行回执，核实后续跑 run 再 finish`);
+    }
+  }
+}
 
 // 回读写操作的可观察结果：消息用实际截止时间＋快退避看对应 run（并把剩余预算传给在途请求），改名看标题，settle 看状态。
 async function verify(c, result) {
@@ -340,6 +354,7 @@ async function verify(c, result) {
     if (c.tool === "t3_thread_organize") return { verified: h.thread?.settled ? "settled" : "not-settled" };
     if (c.tool !== "t3_thread_send") return { verified: h.thread?.status ?? "unknown" };
     if (result?.queuedRunId && (!result.runId || result.delivery === "queued")) return { verified: "queued", queuedRunId: result.queuedRunId };
+    if (!result?.runId) return { verified: "unknown" };
     const runs = h.recentRuns ?? [];
     const run = result?.runId ? runs.find((r) => (r.runId ?? r.id) === result.runId) : null;
     if (run && STARTED.has(run.status)) return { verified: run.status, runId: run.runId ?? run.id };
@@ -521,13 +536,23 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
         if (d.handoffDone) continue;
         if (d.handoff) putHandoff(state, d.handoff);
         // 补做尚未交回时，保留已建线的接手记录供下轮结案复核。
-        if (d.handoffResolve && (d.calls ?? []).some((c) => settleGuard(d, c, pending))) continue;
-        if (d.handoffResolve?.outcome === "accepted" && d.calls?.some((c) => c.tool === "t3_thread_send") &&
-            pending.some((h) => h.launchedThreadLink && sourceKey(h) === sourceKey(d.handoffResolve))) continue;
+        delete d.handoffDeferred;
+        if (d.handoffResolve && ((d.calls ?? []).some((c) => settleGuard(d, c, pending)) ||
+            (d.handoffResolve.outcome === "accepted" && d.calls?.some((c) => c.tool === "t3_thread_send") &&
+            pending.some((h) => h.launchedThreadLink && sourceKey(h) === sourceKey(d.handoffResolve))))) {
+          d.handoffDeferred = true;
+          continue;
+        }
         if (d.handoffResolve) resolveHandoff(state, d.handoffResolve);
         if (d.handoff || d.handoffResolve) d.handoffDone = true;
       }
       saveState(state);
+      const checkpoint = () => {
+        const tmp = decisionsFile + ".tmp";
+        writeFileSync(tmp, JSON.stringify(decisions, null, 1) + "\n");
+        renameSync(tmp, decisionsFile);
+      };
+      checkpoint();
       await connect("t3-patrol-round");
       const fresh = [];
       for (const d of decisions) {
@@ -536,12 +561,15 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
           await refreshRecovery(snap, d);
         } catch (e) {
           for (const [i, c] of (d.calls ?? []).entries()) {
-            if (!d.results[i]?.ok) d.results[i] = { tool: c.tool, ok: false, error: e.message };
+            if (!d.results[i]) d.results[i] = { tool: c.tool, ok: false, error: e.message };
           }
           continue;
         }
         for (const [i, c] of (d.calls ?? []).entries()) {
-          if (d.results[i]?.ok) continue;
+          if (d.results[i]) {
+            if (d.results[i].ok && !d.results[i].verified) fresh.push([d.results[i], c]);
+            continue;
+          }
           const blocked = settleGuard(d, c, pending);
           if (blocked) {
             d.results[i] = { tool: c.tool, ok: false, error: blocked };
@@ -563,14 +591,19 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
               continue;
             }
           }
+          // 若在请求发出和收到响应之间被杀，续跑也不能盲发第二次。
+          d.results[i] = { tool: c.tool, ok: false, error: "投递未确认，核对目标活动后再决定是否重试" };
+          checkpoint();
           [d.results[i]] = await runCalls([{ label: `${d.title ?? d.threadId} #${i}`, ...c }], { allowSettle: isSettle(c), roundValidated: true });
+          checkpoint();
           fresh.push([d.results[i], c]);
         }
       }
+      checkpoint();
       await Promise.all(fresh.map(async ([res, c]) => {
         if (res.ok && c.args?.threadId) Object.assign(res, await verify(c, res.result));
       }));
-      writeFileSync(decisionsFile, `${JSON.stringify(decisions, null, 1)}\n`);
+      checkpoint();
       const rows = decisions.flatMap((d) => (d.results ?? []).map((r) => `${d.title ?? d.threadId}｜${r.tool}｜${r.ok ? r.verified : `失败：${r.error}`}`));
       console.log(rows.join("\n") || "没有写操作");
       process.exitCode = decisions.some((d) => (d.results ?? []).some((r) => !r.ok)) ? 1 : 0;
@@ -588,6 +621,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
         ...(e.patrolExcluded ?? []).map((x) => threadKey(e.environmentId, x.id)),
       ]));
       validateMaintenance(snap, decisions);
+      requireReceipts(decisions);
       recordDecisions(state, decisions.filter((d) => alive.has(threadKey(d.environmentId, d.threadId))), { alive });
       commitRound(state, snap);
       saveState(state);
