@@ -391,11 +391,18 @@ async function handoffTargetOf(h, reachableIds, localEnvId) {
 }
 
 // 只筛研判候选。检查失败是否仅来自基线，需结合交回全文另证。
-export function maintenancePrGate(health, count) {
+export function maintenancePrGate(health, count, lastRunEndedAt) {
   if (!count || health.length !== count || health.some((h) =>
     h.pendingChecks > 0 || h.checks?.some((c) => c.state === "pending") ||
     (!h.checks?.length && !(h.reviewsOnHead > 0)) || /REQUEST_CHANGES|CHANGES_REQUESTED/i.test(h.headReview?.state ?? "")
   )) return {};
+  const reviewFailure = (c) => c.state === "failure" && /审查|review/i.test(c.name);
+  if (health.some((h) => h.checks?.some(reviewFailure))) {
+    const end = Date.parse(lastRunEndedAt);
+    const h = health[0];
+    return count === 1 && h.head && Date.parse(h.headAt) <= end &&
+      h.checks.some((c) => reviewFailure(c) && Date.parse(c.at) > end) ? { lateReview: true } : {};
+  }
   const failed = health.filter((h) => h.failChecks?.length || h.checks?.some((c) => c.state === "failure"));
   if (failed.length) {
     const approved = (h) => h.head && (/^APPROVE[D]?$/i.test(h.headReview?.state ?? "") ||
@@ -450,8 +457,8 @@ async function snapshotEnv(env, ctx) {
           };
         })).filter(Boolean)
       : [];
-    const gate = maintenancePrGate(maintPrHealth, openPrs.length);
-    const reviewIdle = gate.openPrIdle || gate.baselineReview;
+    const gate = maintenancePrGate(maintPrHealth, openPrs.length, idle.lastRunEndedAt);
+    const reviewIdle = gate.openPrIdle || gate.baselineReview || gate.lateReview;
     const openPrTags = openPrs.map((p) => `${p.repository}#${p.number}:${p.state}${p.watching === false ? "(unwatched)" : ""}`);
     const pendingHandoff = ctx.state.pendingHandoffs.find((h) => h.sourceEnvironmentId === env.environmentId && h.sourceThreadId === t.threadId) ?? null;
     const hold = ctx.state.threads[threadKey(env.environmentId, t.threadId)] ?? null;

@@ -95,6 +95,7 @@ export const deviceCheckMessage = "【巡检】收结前核查设备锁：巡检
 const cleanupStep = "若仍绑定未留壳的链接树，核实工作区干净、改动已合入且无他用后，按 `$git-prefs` 在当前树根运行 `empty-worktree.mjs` 留壳并删本地分支。";
 export const cleanupMessage = "【巡检】收结前回收当前工作树：" + cleanupStep + deviceStep + "只处理以上事项，不等确认。";
 export const issueCloseoutMessage = "【巡检】收结前核对来源问题状态：按 `$pr-finish` 在全需求落地时补挂合并 PR、关单并将工作流置 done，回读确认；仍有必交段则保持进行中并说明。" + cleanupStep + deviceStep + "一次回报问题状态、回收结果和设备锁，只处理以上事项，不等确认。";
+export const reviewMessage = "【巡检】交回后有新的失败审查。请核对本线 PR、当前 HEAD 和轮次，按原任务与 `$pr-review-loop` 复核迟到意见，沿用原预算，回报处理依据、剩余门禁和冲突。仅恢复原授权的复审，不扩大范围，不合并。";
 export const finishMessage = "【巡检】本线 PR 审查已收敛，请按 `$pr-finish` 整合并清基线；复核当前 HEAD，必需检查通过且无 blocker 才合并，否则回报阻塞。合并后回报交接、问题状态、工作树回收和设备锁。" + deviceStep + "不要等我确认。";
 
 const QUEUED_STATUS = new Set(["preparing", "queued", "starting"]);
@@ -191,6 +192,7 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
     items, out,
     ...(batch.items.some((i) => i.kind === "maintenance") ? { maintenanceRecoveryMessage: recoveryMessage } : {}),
     ...(batch.items.some(isSettleCandidate) ? { maintenanceDeviceCheckMessage: deviceCheckMessage, maintenanceCleanupMessage: cleanupMessage, maintenanceIssueCloseoutMessage: issueCloseoutMessage } : {}),
+    ...(batch.items.some((i) => i.lateReview) ? { maintenanceReviewMessage: reviewMessage } : {}),
     ...(batch.items.some((i) => i.openPrIdle || i.baselineReview || i.kind === "hot") ? { maintenanceFinishMessage: finishMessage } : {}),
     commands: {
       evidence: `node ${join(SCRIPTS, "patrol-evidence.mjs")} --thread <threadId>@${batch.environmentId} [--pr <owner/repo#N>@<PR URL>] [--after <position>] [--queue] [--devices]`,
@@ -199,7 +201,7 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
 }
 
 // 执行边界以快照身份为准，整批校验先于任何副作用。
-const closeoutMessages = new Set([deviceCheckMessage, cleanupMessage, issueCloseoutMessage, finishMessage]);
+const closeoutMessages = new Set([deviceCheckMessage, cleanupMessage, issueCloseoutMessage, reviewMessage, finishMessage]);
 const isAllowedSendArgs = (args) => !Object.keys(args ?? {}).some((k) => !["threadId", "environmentId", "mode", "message"].includes(k));
 
 export function validateMaintenance(snap, decisions, managed = managedKeys()) {
@@ -240,6 +242,7 @@ export function validateMaintenance(snap, decisions, managed = managedKeys()) {
       if (item.needsRename && c.tool === "t3_thread_update" && c.args.action === "rename" && hasRef(c.args.title)) continue;
       if (canCloseOrHandoff(item) && d.action === "settle" && isSettle(c) && maintenanceCloseoutOutcomes.has(d.closeout?.outcome) && hasRef(d.closeout?.evidenceRef) && hasRef(d.closeout?.deviceRef)) continue;
       if (canCloseOrHandoff(item) && d.action === "send" && c.tool === "t3_thread_send" && [deviceCheckMessage, cleanupMessage, issueCloseoutMessage].includes(c.args.message) && isAllowedSendArgs(c.args)) continue;
+      if (item.lateReview && hasRef(d.reviewEvidence) && d.action === "send" && c.tool === "t3_thread_send" && c.args.message === reviewMessage && isAllowedSendArgs(c.args)) continue;
       if ((item.openPrIdle || (item.baselineReview && hasRef(d.baselineEvidence))) && d.action === "send" && c.tool === "t3_thread_send" && c.args.message === finishMessage && isAllowedSendArgs(c.args)) continue;
       if (c.tool === "t3_thread_send" && (c.args.message !== recoveryMessage || !isAllowedSendArgs(c.args))) throw new Error("maintenance 续跑只允许研判输入中的恢复、收尾、工作树回收、来源问题核对或设备锁核验消息");
       if (item.fault && ["send", "interrupt"].includes(d.action) && hasRef(d.recoveryEvidence) && ["t3_thread_interrupt", "t3_thread_send"].includes(c.tool)) continue;
@@ -296,6 +299,7 @@ export const reviewLine = (d) => [
     ...(d.calls ?? []).map((c) => `${c.tool}${c.args?.title ? `「${c.args.title}」` : ""}`),
     d.handoff ? `交接：→${d.handoff.targetEnvironmentId ?? (d.handoff.candidates?.map((c) => c.label ?? c.targetEnvironmentId).join("/") || "待定")}${d.handoff.launch ? ` 建线「${d.handoff.launch.title ?? ""}」` : d.handoff.candidates?.length ? ` 候选 ${d.handoff.candidates.length} 台` : ""}${d.handoff.needsUser ? "（待确认）" : ""}` : "",
     d.handoffResolve ? `销账：${d.handoffResolve.outcome}` : "",
+    d.reviewEvidence ? "迟到审查：" + d.reviewEvidence : "",
     d.baselineEvidence ? "基线依据：" + d.baselineEvidence : "",
     d.issueReview ? "主巡检核单：" + d.issueReview : "",
     d.closeout ? `结案：${JSON.stringify(d.closeout)}` : "",

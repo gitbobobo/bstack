@@ -14,7 +14,9 @@
 - **结案**：待 settle、缺收尾证据或拟发核验指令，按 [结案门槛](handoff.md#结案门槛) 区分补读与补做；来源问题权限不足或缺回读按[跨环境核单](handoff.md#跨环境核单) 写 `issueReview`。
 
 ## 2. 选主动作
-先按 [命名](naming.md) 核命名（可与主动作并列）。**交回优先**：maintenance 的 `openPrIdle`/`baselineReview` 与纳管停驻 open PR 先核本线归属、当前 HEAD 审查通过、无 blocker、完整回复已交回待合并。「跟进到收敛」「合并需授权」属交回；用户明确暂停或禁止合并则保留。
+先按 [命名](naming.md) 核命名（可与主动作并列）。**迟到审查优先**：maintenance 的 `lateReview` 先核原任务要求跟进复审、本线同 HEAD 已交回、失败审查晚于交回且未处理、用户未叫停。证齐写 `reviewEvidence`（授权出处、HEAD、交回与失败时间），`send` 原样发 `maintenanceReviewMessage` 后止；冲突不妨碍复核。否则写明缺项与恢复条件。
+
+**交回收尾**：maintenance 的 `openPrIdle`/`baselineReview` 与纳管停驻 open PR 先核本线归属、当前 HEAD 审查通过、无 blocker、完整回复已交回待合并。「跟进到收敛」「合并需授权」属交回；用户明确暂停或禁止合并则保留。
 - 检查通过 → `send` 原样发 `maintenanceFinishMessage`。
 - 仅基线失败 → `baselineEvidence` 写 HEAD、逐项失败出处和目标分支对照，证实与本次改动无关才发同一指令。收尾负责同步基线、重跑门禁；不能凭自称无关放行。
 

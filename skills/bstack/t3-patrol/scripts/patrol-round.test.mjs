@@ -16,6 +16,24 @@ test("维护收尾分开待审、纯 review、基线待核；计数字段是数�
   assert.deepEqual(maintenancePrGate([{ checks: [review], pendingChecks: 1 }], 1), {});
 });
 
+test("交回后同 HEAD 迟到的失败审查只能原线复核，不当基线或直接合并", async () => {
+  const { validateMaintenance, reviewMessage, finishMessage } = await import("./patrol-round.mjs");
+  const ended = "2026-12-12T17:24:06.598Z";
+  const review = { name: "视觉审查", state: "failure", at: "2026-12-13T01:30:24+08:00" };
+  const h = { head: "5973f1d388", headAt: "2026-12-13T01:12:33+08:00", checks: [review, { name: "代码审查", state: "success" }], failChecks: [review.name], mergeable: "Conflicting" };
+  const gate = maintenancePrGate([h], 1, ended);
+  assert.deepEqual(gate, { lateReview: true });
+  assert.deepEqual(maintenancePrGate([h], 1, review.at), {});
+  assert.deepEqual(maintenancePrGate([{ ...h, headAt: review.at }], 1, ended), {});
+  const s = snap();
+  s.environments[0].maintenance = [{ id: "local", ...gate }];
+  const target = { environmentId: "e1", threadId: "local" };
+  const send = (message, reviewEvidence) => validateMaintenance(s, [{ ...target, action: "send", reviewEvidence, calls: [{ tool: "t3_thread_send", args: { ...target, mode: "auto", message } }] }], new Set());
+  send(reviewMessage, "本线原任务要求跟进到收敛，交回后视觉审查失败");
+  assert.throws(() => send(reviewMessage), /maintenance/);
+  assert.throws(() => send(finishMessage, "交回"), /maintenance/);
+});
+
 test("执行中断不能用计划冒充回执推进水位，明确失败可记账", () => {
   const d = { calls: [{}, {}], results: [{ ok: true }] };
   assert.throws(() => requireReceipts([d]), /缺执行回执/);
