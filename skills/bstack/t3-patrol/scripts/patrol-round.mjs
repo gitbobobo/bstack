@@ -94,9 +94,10 @@ const deviceStep = "复用本线最后一次无参 device_list 的 open=[] 回�
 export const deviceCheckMessage = "【巡检】收结前核查设备锁：巡检未读到有效回执，本次请实际调用无参 device_list，若有 open 则逐个按 hostId/deviceId 执行 device_close（Simlock/EAS 传 shutdown:true）并复查。回报 open 与失败项，只核设备，不等确认。";
 const cleanupStep = "若仍绑定未留壳的链接树，核实工作区干净、改动已合入且无他用后，按 `$git-prefs` 在当前树根运行 `empty-worktree.mjs` 留壳并删本地分支。";
 export const cleanupMessage = "【巡检】收结前回收当前工作树：" + cleanupStep + deviceStep + "只处理以上事项，不等确认。";
-export const issueCloseoutMessage = "【巡检】收结前核对来源问题状态：按 `$pr-finish` 在全需求落地时补挂合并 PR、关单并将工作流置 done，回读确认；仍有必交段则保持进行中并说明。" + cleanupStep + deviceStep + "一次回报问题状态、回收结果和设备锁，只处理以上事项，不等确认。";
+const issueStep = "Fast Ship 全需求落地时补挂合并 PR、置工作流 done 并回读两项，保留开关状态（open + done 即完成，无需询问关单）；仍有必交段则保持进行中并说明。";
+export const issueCloseoutMessage = "【巡检】收结前核对来源问题状态：按 `$pr-finish` 同步。" + issueStep + cleanupStep + deviceStep + "一次回报问题状态、回收结果和设备锁，只处理以上事项，不等确认。";
 export const reviewMessage = "【巡检】交回后有新的失败审查。请核对本线 PR、当前 HEAD 和轮次，按原任务与 `$pr-review-loop` 复核迟到意见，沿用原预算，回报处理依据、剩余门禁和冲突。仅恢复原授权的复审，不扩大范围，不合并。";
-export const finishMessage = "【巡检】本线 PR 审查已收敛，请按 `$pr-finish` 整合并清基线；复核当前 HEAD，必需检查通过且无 blocker 才合并，否则回报阻塞。合并后回报交接、问题状态、工作树回收和设备锁。" + deviceStep + "不要等我确认。";
+export const finishMessage = "【巡检】本线 PR 审查已收敛，请按 `$pr-finish` 整合并清基线；复核当前 HEAD，必需检查通过且无 blocker 才合并，否则回报阻塞。" + issueStep + "合并后回报交接、问题状态、工作树回收和设备锁。" + deviceStep + "不要等我确认。";
 
 const QUEUED_STATUS = new Set(["preparing", "queued", "starting"]);
 const LIVE_STATUS = new Set(["preparing", "queued", "starting", "running", "waiting"]);

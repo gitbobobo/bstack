@@ -11,7 +11,7 @@
 - **PR（prHealth）**：HEAD pending 或 headAt 后无结论未超 `reviewWaitMinutes` = 审查在途；`(stale)` 或 `failChecks` 非空且停 = 未处理结论；HEAD 审查与检查全 success = 已收敛；`(health-unavailable)` 见 [核不到 PR 实况](snapshot.md#核不到-pr-实况)。
 - **进展**：仅活跃 run 近期有实质进展取 `none`；已停的看最后实质回复，跳过未启动就取消的排队通知。
 - **交接目标**：`handoffTarget.hasWorkActivity` 仅唤醒，须 tail 证本段命令/改动/验证才 `handoffResolve`+`closeout(outcome:"accepted")`。
-- **结案**：待 settle、缺收尾证据或拟发核验指令，按 [结案门槛](handoff.md#结案门槛) 区分补读与补做；来源问题权限不足或缺回读按[跨环境核单](handoff.md#跨环境核单) 写 `issueReview`。
+- **结案**：待 settle、缺收尾证据或拟发核验指令，按 [结案门槛](handoff.md#结案门槛) 区分补读与补做；Fast Ship 询问关单或仅关闭被拒，按 PR 关联与工作流回读判定，不进 `idle-question`；缺证或同步失败按[跨环境核单](handoff.md#跨环境核单) 写 `issueReview`。
 
 ## 2. 选主动作
 先按 [命名](naming.md) 核命名（可与主动作并列）。**迟到审查优先**：maintenance 的 `lateReview` 先核原任务要求跟进复审、本线同 HEAD 已交回、失败审查晚于交回且未处理、用户未叫停。证齐写 `reviewEvidence`（授权出处、HEAD、交回与失败时间），`send` 原样发 `maintenanceReviewMessage` 后止；冲突不妨碍复核。否则写明缺项与恢复条件。
@@ -36,7 +36,7 @@ failed/interrupted/非用户 cancelled/queued 超 `queuedMinutes`/running 久无
 - `none`：活跃 run 近期有实质活动 → 不打扰
 
 ### C. 等待、决策与收尾
-- `release-defer`：必交仅剩部署/发布/分发/通知用户 → 令来源 issue 写「发布由用户择时进行」及未做操作、关单并置工作流 `done` 回读后回报，回读走结案门槛
+- `release-defer`：必交仅剩部署/发布/分发/通知用户 → 按[发布择时](../SKILL.md#权限边界)记录；令来源线补挂合并 PR、置 `done` 并回读，Fast Ship 保留开关状态
 - `waiver`：缺人工/截图/实体设备验收或问豁免 → 授权审查+自动化替代，写豁免/替代证据/未测项，核余项收尾（非 needsUser）
 - `finish`（PR 已合并）：核原任务与收尾汇报，有必交按 [交接](handoff.md) 写 `handoff`；其余走结案门槛，一条消息列齐 `$pr-finish` 剩余项。
 - `resource`：停在「【等待资源】」→ 分诊含释放或满时限按 t3-orchestrator 重查；否则 `none`
