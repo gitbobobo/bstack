@@ -76,14 +76,17 @@ test("待交接建线默认补编排入口，保留已有首行命令和接力�
     [swift, undefined, `/t3-orchestrator\n\n${swift}`],
     [`/t3-orchestrator\n${swift}`, undefined, `/t3-orchestrator\n${swift}`],
     [`/skill:t3-orchestrator\n${swift}`, undefined, `/skill:t3-orchestrator\n${swift}`],
-    [verify, true, verify],
+    [verify, true, null],
     [other, undefined, withReminder],
     [withReminder, undefined, withReminder],
   ]) {
     const launch = { projectId: "e-mini-mus", title: "交接", message, ...(verificationOnly ? { verificationOnly } : {}) };
-    const result = await launchHandoff({ canonicalKey: MUS, sourceThreadId: "old", targetEnvironmentId: "e-mini", launch }, model, config, async (tool, input) => {
+    const result = await launchHandoff({ canonicalKey: MUS, sourceEnvironmentId: "e-pc", sourceThreadId: "old", targetEnvironmentId: "e-mini", launch }, model, config, async (tool, input) => {
       assert.equal(tool, "t3_thread_launch");
-      assert.equal(input.message, expected);
+      if (verificationOnly) {
+        assert.ok(input.message.startsWith(verify));
+        assert.match(input.message, /不开 PR.*t3_thread_send.*environmentId=e-pc，threadId=old/);
+      } else assert.equal(input.message, expected);
       assert.equal(input.clientRequestId, "t3-patrol-handoff-old");
       assert.equal(input.projectId, launch.projectId);
       assert.equal(input.modelSelection, model);
@@ -175,6 +178,9 @@ test("无序多目标交接：动态挑选空闲候选（余位多者优先）�
   assert.match(p.handoffPlan[0].handoff.launch.message, /> 后续：合并后按同一提示词换新 PR 号交接给 Mac mini、MBP（顺序不限，空闲设备优先）$/);
   assert.equal(p.picks.length, 1, "同一交接一次只占 1 个名额，同池余位继续派新题");
   assert.equal(p.slots.find((s) => s.environmentId === "e-mbp").used, 0, "未选中的候选设备不占名额");
+  const verification = multi.candidates.map(c => ({ ...c, launch: { ...c.launch, verificationOnly: true } }));
+  const verifyPlan = plan({ capacity: cap, handoffs: [{ ...multi, candidates: verification }] });
+  assert.match(verifyPlan.handoffPlan[0].handoff.launch.message, /> 后续：回传验收结果后交接给 Mac mini、MBP/);
   // 两台候选均满载时阻塞并列明原因，不占池。
   const full = plan({ capacity: { environments: [env("e-mini", [0, 0]), env("e-pc", [0, 0]), env("e-mbp", [0, 0])] }, handoffs: [multi] });
   assert.ok(!full.handoffPlan[0].slot);

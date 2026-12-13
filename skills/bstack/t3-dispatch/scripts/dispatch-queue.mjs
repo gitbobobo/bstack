@@ -56,11 +56,12 @@ const envAlias = (capacity, environmentId) => {
   return e ? (e.alias ?? e.label ?? environmentId) : null;
 };
 
-function appendRemainingCandidates(message, remaining, capacity) {
+function appendRemainingCandidates({ message, verificationOnly }, remaining, capacity) {
   if (!remaining.length || /(?:^|\n)>\s*后续[:：]/.test(message)) return message;
   const names = remaining.map((c) => c.label ?? envAlias(capacity, c.targetEnvironmentId) ?? c.targetEnvironmentId);
   const suffix = remaining.length > 1 ? "（顺序不限，空闲设备优先）" : "";
-  return `${message.trimEnd()}\n\n> 后续：合并后按同一提示词换新 PR 号交接给 ${names.join("、")}${suffix}`;
+  const next = verificationOnly ? "回传验收结果后交接给" : "合并后按同一提示词换新 PR 号交接给";
+  return `${message.trimEnd()}\n\n> 后续：${next} ${names.join("、")}${suffix}`;
 }
 
 // 只决定出队顺序；check(entry, repo) 返回 freshnessOf 结果，不通过的题目不占空位。
@@ -96,7 +97,7 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
         const resolved = {
           ...h,
           targetEnvironmentId: best.candidate.targetEnvironmentId,
-          launch: { ...best.candidate.launch, message: appendRemainingCandidates(best.candidate.launch.message, remaining, capacity) },
+          launch: { ...best.candidate.launch, message: appendRemainingCandidates(best.candidate.launch, remaining, capacity) },
         };
         handoffPlan.push({ handoff: resolved, target: best.target, slot: best.hit.slot });
       } else {
@@ -206,8 +207,10 @@ const threadLink = (environmentId, threadId) => `t3-thread://v2/${environmentId}
 const ORCHESTRATOR = "/t3-orchestrator";
 const ORCHESTRATOR_REMINDER = "请先加载并按 `t3-orchestrator` 技能执行；小任务直接做。";
 
-function handoffMessage({ message, verificationOnly }) {
-  if (verificationOnly === true) return message;
+function handoffMessage({ launch: { message, verificationOnly }, sourceEnvironmentId, sourceThreadId }) {
+  if (verificationOnly === true) {
+    return `${message.trimEnd()}\n\n纯验收：只验证，不改仓库文件、不提交、不开 PR。无论通过、失败或受阻，都用 t3_thread_send 向原线程（environmentId=${sourceEnvironmentId}，threadId=${sourceThreadId}）回传版本、结果、证据与未测项，确认发送成功后回报回执。`;
+  }
   const lineEnd = /\r\n|\n|\r/.exec(message);
   const firstLine = lineEnd ? message.slice(0, lineEnd.index) : message;
   const newline = lineEnd?.[0] ?? "\n";
@@ -229,7 +232,7 @@ export async function launchHandoff(h, modelSelection, config, callTool = call) 
     modelSelection,
     runtimeMode: config.runtimeMode,
     workspaceStrategy: { type: "worktree", baseRef: repoCfg?.baseRef ?? "main", startFromOrigin: true },
-    message: handoffMessage(h.launch),
+    message: handoffMessage(h),
     clientRequestId: `t3-patrol-handoff-${h.sourceThreadId}`,
   });
   return { threadId: r.threadId, link: r.link };

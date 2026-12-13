@@ -10,7 +10,7 @@
 ## 1. 判据
 - **PR（prHealth）**：HEAD pending 或 headAt 后无结论未超 `reviewWaitMinutes` = 审查在途；`(stale)` 或 `failChecks` 非空且停 = 未处理结论；HEAD 审查与检查全 success = 已收敛；`(health-unavailable)` 见 [核不到 PR 实况](snapshot.md#核不到-pr-实况)。
 - **进展**：仅活跃 run 近期有实质进展取 `none`；已停的看最后实质回复，跳过未启动就取消的排队通知。
-- **交接目标**：`handoffTarget.hasWorkActivity` 仅唤醒，须 tail 证本段命令/改动/验证才 `handoffResolve`+`closeout(outcome:"accepted")`。
+- **交接目标**：`handoffTarget.hasWorkActivity` 仅唤醒，[纯验收](handoff.md#纯验收)须证原线程收到结果，实施段须 tail 证本段命令/改动/验证，才 `handoffResolve`+`closeout(outcome:"accepted")`。
 - **结案**：待 settle、缺收尾证据或拟发核验指令，按 [结案门槛](handoff.md#结案门槛) 区分补读与补做；Fast Ship 询问关单或仅关闭被拒，按 PR 关联与工作流回读判定，不进 `idle-question`；缺证或同步失败按[跨环境核单](handoff.md#跨环境核单) 写 `issueReview`。
 
 ## 2. 选主动作
