@@ -1,0 +1,76 @@
+# 哪些指令值得占用上下文？
+
+[返回目录](README.md) · [工程实践长帖](https://x.com/poteto/status/2130046873268334977) · [团队协作回复](https://x.com/poteto/status/2130101150418346219) · [再次引用盲测提示词](https://x.com/poteto/status/2130894980352983076)
+
+## 先看一条规则失败时，谁能发现它
+
+同一个团队可以各用各的提示词。要让每个人交付的代码遵守相同标准，可以从一次具体的错误倒推检查手段。
+
+| 经常写进提示词的话（整理举例） | 可以怎样落实 |
+| --- | --- |
+| 别跨层引用内部模块 | 用导入边界检查拦住违规依赖。 |
+| 别再照抄旧接口 | 移除死代码和旧 API，留下可模仿的正确用法。 |
+| 测试要有意义 | 做变异测试，故意改变一小段行为，观察测试会不会失败。 |
+| 注意业务例外 | 先看类型或测试能否表达。剩下确实需要判断的部分，写成短指令再评估。 |
+
+她把规则和技能看作对模型行为的[临时补丁](https://x.com/poteto/status/2130075631274623336)。存量仓库已经有的模式、lint 和测试能帮助代理，新项目则更需要人把架构定好。[新旧项目的区别](https://x.com/poteto/status/2131171538686931271)
+
+## 完整提示词 · 盘点、删减、盲测
+
+[12 月 4 日原帖](https://x.com/poteto/status/2128595523787431957)。这段原文包含直接删除文件内容的要求，阅读时留意第 2 步的先后顺序和第 3 步的对照条件。
+
+```text
+Audit all unstructured agent-facing text in this repo (AGENTS.md, skills, cursor rules, architecture/spec markdown docs) and replace as much of it as possible with executable code, types, lints, and tests. Then prove empirically what text actually earns its context window.
+
+1. Inventory: list every doc, rule, and skill file, its byte size, and classify each claim into:
+   - Restates code or types (delete)
+   - Mechanically enforceable (convert into a linter, compiler check, typed API, or test, then delete the prose)
+   - Irreducible judgment call (candidate to keep, only if concise)
+
+2. Prune and enforce: move enforceable rules into CI/lints/tests first, delete the dead prose, and shrink root instructions to only what automated checks cannot catch.
+
+3. Run a blinded ablation eval before keeping any remaining instructions/skills:
+   - Pick 1 to 2 representative real tasks from this repo with an objective rubric and stress tests.
+   - Pre-register a prune rule before running (for example: drop the larger text set unless its median beats the smaller set by at least 2 points).
+   - Run 3 fresh isolated replicates per condition on clean commits that differ ONLY in the text under test:
+     - A: full current instructions/skills
+     - B: domain-only instructions
+     - C: minimal root instructions only (0 skills/extra docs)
+   - Audit transcripts for leaks (verify which files were actually opened vs just sitting in the system prompt).
+   - Grade blinded diffs + built artifacts only (strip branch names, SHAs, and notes) using a separate judge model + automated probe tests.
+
+4. Report the scorecard, which docs/skills were never opened, where extra text hurt or helped, and delete everything that fails the pre-registered prune rule. Turn any recurring failure modes into tests or lints, not new prose.
+```
+
+**中译**
+
+```text
+审查这个仓库中所有面向智能体的非结构化文本（AGENTS.md、技能、Cursor 规则、架构或规格说明 Markdown 文档），尽可能用可执行代码、类型、静态检查和测试来替代。然后用实验证明，哪些文字确实值得占用上下文窗口。
+
+1. 盘点：列出所有文档、规则和技能文件，记录各自的字节数，并把其中每条陈述分类：
+   - 重述代码或类型已经表达的内容（删除）
+   - 可以机械执行（转成静态检查、编译器检查、带类型约束的 API 或测试，然后删除文字说明）
+   - 必须依赖判断（只有足够简洁才考虑保留）
+
+2. 删减并落实约束：先把能强制执行的规则移入 CI、静态检查或测试，删除失去作用的文字，把根目录指令精简到只剩自动检查发现不了的事项。
+
+3. 决定保留任何剩余指令或技能之前，做一次盲法消融评估：
+   - 从仓库里选 1 到 2 个有代表性的真实任务，配好客观的评分标准和压力测试。
+   - 运行前写定删减规则（例如：除非较长文本组的中位分比较短组至少高 2 分，否则舍弃较长组）。
+   - 使用干净的提交版本，各版本之间只有待测文本不同。每组在全新、隔离的环境下独立运行 3 次：
+     - A：现有的全部指令和技能
+     - B：仅领域相关指令
+     - C：仅保留最少的根目录指令（不含技能或额外文档）
+   - 检查会话记录有无信息泄漏（核实哪些文件真的被打开过，哪些内容只是出现在系统提示里）。
+   - 隐去分支名、提交 SHA 和备注，只对匿名化的代码差异和构建产物评分。使用独立的裁判模型和自动化探测测试。
+
+4. 提交评分表，说明哪些文档或技能从未被打开，额外的文字在哪里有帮助、在哪里拖了后腿。删除所有未达到预设保留条件的内容。把反复出现的失败模式变成测试或静态检查规则，别再加文字说明。
+```
+
+## 怎样读这份实验
+
+消融就是拿掉一部分指令，看同一个任务会发生什么变化。盲评则让评分者看不到哪个版本用了更多指令。两者分别解决“改了什么”和“评分会不会受标签影响”。
+
+**算分示例（虚构）**　短版三次得分为 6、7、8，中位数是 7。长版得 7、8、10，中位数是 8。虽然最高分达到 10，但中位数只提高 1 分，按帖中的示例仍应删去长版。长版中位数达到 9 才过线。
+
+作者没有在这条提示词里公布实验成绩。[一位读者的四组盲测](https://x.com/kostyniuk00/status/2130040797877682680)是独立实践，与原帖的三组设计分开看。
