@@ -98,6 +98,27 @@ test("待交接建线默认补编排入口，保留已有首行命令和接力�
   }
 });
 
+test("同池每轮只空一席：按上次成功派活轮换，归档、认领失败和其他仓派活不重置顺序", () => {
+  const capacity = { environments: [env("e-pc", [1, 1], { [MUS]: "heavy", [TMA]: "heavy" })] };
+  const pool = { repos: { [MUS]: [entry("1"), entry("2")], [TMA]: [entry("3"), entry("4")] } };
+  const ledger = [];
+  const record = (repo, id, event) => ledger.push({ repo, id, event, at: new Date(NOW - 10000 + ledger.length).toISOString() });
+  const pick = () => plan({ capacity, pool, ledger }).picks.map((p) => p.entry.id);
+  assert.deepEqual(pick(), ["1"]);
+  record(MUS, "1", "launched");
+  record(MUS, "1", "retired");
+  pool.repos[MUS].shift();
+  record(TMA, "3", "claimed");
+  record(TMA, "3", "released");
+  record("host/o/other", "5", "launched");
+  assert.deepEqual(pick(), ["3"]);
+  record(TMA, "3", "launched");
+  assert.deepEqual(pick(), ["2"]);
+  record(MUS, "2", "launched");
+  pool.repos[MUS].push(entry("6"));
+  assert.deepEqual(pick(), ["4"]);
+});
+
 test("同池仓库共享空位；过期、在派与设备不适配的题目跳过", () => {
   const shared = { [MUS]: "heavy", [TMA]: "heavy" };
   const p = plan({ capacity: { environments: [env("e-pc", [1, 1], shared)] }, pool: { repos: { [MUS]: [entry("1")], [TMA]: [entry("9")] } } });

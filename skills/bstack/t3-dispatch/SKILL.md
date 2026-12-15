@@ -3,7 +3,7 @@ name: t3-dispatch
 description: 补货题库并出队建工作树线程派活。给设备派任务或巡检派活时使用。
 ---
 
-题库 `~/.config/bstack/state/t3-dispatch-candidates.json` 两段执行：**补货**（库存 < 可派池名额之和×`stock.multiplier` 或单设备适配 < 池空位）→ **出队**（按序弹 ready 复核建线）。
+题库 `~/.config/bstack/state/t3-dispatch-candidates.json` 两段执行：**补货**（库存 < 可派池名额之和×`stock.multiplier` 或单设备适配 < 池空位）→ **出队**（仓库按上次成功派活从早到晚轮询，未派过的优先；仓内按题库顺序取 ready 复核建线）。
 `S=<技能目录>/scripts`，`P=<t3-patrol>/scripts`；容量沿用 t3-patrol，盘/内存由新线重验证前自查（`t3-orchestrator`「资源不足时」）。
 
 ## 1. 前提

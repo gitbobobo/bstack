@@ -130,6 +130,12 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
     const allowed = r.devices?.length ? new Set(r.devices) : null;
     return { repo: r.repo, allowed, entries: stockOf(pool.repos?.[r.repo] ?? [], { now, maxAgeHours: config.stock?.maxAgeHours }).filter((e) => !active.has(e.id)) };
   });
+  // 台账按追加顺序记录派活。保留已收尾的历史，未派过的仓库按配置顺序先行。
+  const lastLaunch = new Map();
+  ledger.forEach((e, i) => {
+    if (e.event === "launched") lastLaunch.set(e.repo, i);
+  });
+  queues.sort((a, b) => (lastLaunch.get(a.repo) ?? -1) - (lastLaunch.get(b.repo) ?? -1));
   const picks = [];
   const dropped = [];
   const recheck = [];
