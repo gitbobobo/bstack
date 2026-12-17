@@ -125,6 +125,7 @@ function contextOf(snap) {
       }),
     })),
     unreachable: (snap.unreachable ?? []).map((u) => u.alias ?? u.label),
+    ...(snap.handoffPredecessors?.length ? { handoffPredecessors: snap.handoffPredecessors } : {}),
     openThreads: (snap.environments ?? []).flatMap((e) => (e.openThreads ?? []).map((t) => ({
       env: e.alias ?? e.label,
       id: t.id,

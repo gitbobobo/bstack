@@ -6,7 +6,7 @@
 // --user 表示用户当面要求派活：跳过 mode 与 PAUSE 闸，perRun 仍封顶。
 // 顺序：
 //   1. 闸：config.mode 为 off、repos 为空或 ~/.config/bstack/PAUSE 存在时不出队；mode 为 dry-run 等同 --dry-run。
-//   2. 交接：pendingHandoffs 中带 launch 且未建线的，按 waitingSince 占目标设备同池空位建线，并回写 launchedThreadLink；
+//   2. 交接：pendingHandoffs 中带 launch 且未建线的，先核同需求前序，再按 waitingSince 占目标设备同池空位建线，并回写 launchedThreadLink；
 //      每条就绪交接只用一个名额，等待前置或设备的交接保留在队列；带 needsUser（等用户授权）的不建线也不占池，即使写了 launch。
 //   3. 题库：各仓库轮流弹出未过期 ready 条目，设备取条目 devices 与配置 devices 的交集里第一个有空位的；
 //      弹出前复核来源：已关闭、出了 PR、离开准入状态或加了暂缓标签的移出题库，正文有更新的改回 pending 待重核，都不占空位。
@@ -24,7 +24,7 @@ import { labelPolicy } from "./dispatch-labels.mjs";
 import { applyPatch, readPool, removeIds, stockOf } from "./candidate-pool.mjs";
 import { launchConfigFor, launchOne } from "./dispatch-launch.mjs";
 import { configDir, loadEnvironments, PATROL_MODEL } from "../../t3-patrol/scripts/patrol-config.mjs";
-import { loadState, putHandoff, saveState } from "../../t3-patrol/scripts/patrol-state.mjs";
+import { handoffKey, latestHandoffOwners, loadState, putHandoff, saveState } from "../../t3-patrol/scripts/patrol-state.mjs";
 import { call, connect, hasSession, NO_SESSION } from "../../t3-patrol/scripts/t3-mcp.mjs";
 
 const lower = (s) => String(s ?? "").toLowerCase();
@@ -64,15 +64,38 @@ function appendRemainingCandidates({ message, verificationOnly }, remaining, cap
   return `${message.trimEnd()}\n\n> 后续：${next} ${names.join("、")}${suffix}`;
 }
 
+// 接手销账不等于合并。即使目标改成 PR 标题或已离开快照，也须核对最近一棒。
+function handoffGate(handoffs, managedThreads) {
+  const owners = latestHandoffOwners(managedThreads);
+  const earlier = new Map();
+  for (const h of handoffs) {
+    if (h.launchedThreadLink && handoffKey(h)) earlier.set(handoffKey(h), h.launchedThreadLink);
+  }
+  return (h, target) => {
+    const { launch, targetEnvironmentId } = target;
+    if (launch?.waitFor) return '待前序：' + launch.waitFor;
+    const key = handoffKey(h, target);
+    if (!key) return;
+    if (earlier.has(key)) return '同需求同目标已有前序：' + earlier.get(key);
+    earlier.set(key, h.sourceLink);
+    const owner = owners.get(key);
+    if (owner && !(launch?.after?.threadId === owner && launch.after.evidenceRef?.trim())) {
+      return '待核前序交付：' + threadLink(targetEnvironmentId, owner);
+    }
+  };
+}
+
 // 只决定出队顺序；check(entry, repo) 返回 freshnessOf 结果，不通过的题目不占空位。
-export function queuePlan({ capacity, config, environments, pool, ledger, handoffs = [], check = () => ({ ok: true }), now = Date.now() }) {
+export function queuePlan({ capacity, config, environments, pool, ledger, handoffs = [], managedThreads = [], check = () => ({ ok: true }), now = Date.now() }) {
   const summary = ledgerSummary(ledger, { now });
   const dayLeft = config.limits.perDay > 0 ? Math.max(0, config.limits.perDay - summary.launched) : Infinity;
   let budget = Math.min(config.limits.perRun, dayLeft);
   const slots = slotsOf(capacity);
   const handoffPlan = [];
+  const gate = handoffGate(handoffs, managedThreads);
   for (const h of [...handoffs].filter((x) => !x.launchedThreadLink).sort((a, b) => Date.parse(a.waitingSince) - Date.parse(b.waitingSince))) {
     if (h.candidates?.length) {
+      const blockers = new Map(h.candidates.map((c) => [c, gate(h, c)]));
       const targetLabel = h.candidates.map((c) => c.label ?? envAlias(capacity, c.targetEnvironmentId) ?? c.targetEnvironmentId).join("/");
       if (h.needsUser) {
         handoffPlan.push({ handoff: h, target: targetLabel, blocked: `等你授权：${h.needsUser}` });
@@ -82,6 +105,7 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
       const reasons = [];
       for (const c of h.candidates) {
         const name = c.label ?? envAlias(capacity, c.targetEnvironmentId) ?? c.targetEnvironmentId;
+        if (blockers.get(c)) { reasons.push(`${name} ${blockers.get(c)}`); continue; }
         const hit = slotFor(capacity, slots, c.targetEnvironmentId, h.canonicalKey);
         if (!hit) { reasons.push(`${name} 不可达或无该仓库项目`); continue; }
         const t = `${hit.slot.alias}/${hit.slot.pool}`;
@@ -94,10 +118,13 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
       if (best) {
         best.hit.slot.used++;
         const remaining = h.candidates.filter((c) => c.targetEnvironmentId !== best.candidate.targetEnvironmentId);
+        const waits = remaining.filter((c) => blockers.get(c)).map((c) =>
+          (c.label ?? c.targetEnvironmentId) + '：' + blockers.get(c));
+        const message = appendRemainingCandidates(best.candidate.launch, remaining, capacity);
         const resolved = {
           ...h,
           targetEnvironmentId: best.candidate.targetEnvironmentId,
-          launch: { ...best.candidate.launch, message: appendRemainingCandidates(best.candidate.launch, remaining, capacity) },
+          launch: { ...best.candidate.launch, message: waits.length ? message + "\n> 后续建线前须复核：" + waits.join("；") : message },
         };
         handoffPlan.push({ handoff: resolved, target: best.target, slot: best.hit.slot });
       } else {
@@ -107,8 +134,13 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
     }
     const hit = slotFor(capacity, slots, h.targetEnvironmentId, h.canonicalKey);
     const target = hit ? `${hit.slot.alias}/${hit.slot.pool}` : h.targetEnvironmentId;
+    const blocked = gate(h, h);
     if (h.needsUser) {
       handoffPlan.push({ handoff: h, target, blocked: `等你授权：${h.needsUser}` });
+      continue;
+    }
+    if (blocked) {
+      handoffPlan.push({ handoff: h, target, blocked });
       continue;
     }
     if (!hit) {
@@ -280,7 +312,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
         return freshnessOf(entry, issue, config.repos.find((r) => r.repo === repo));
       } catch (e) { return { error: `来源复核失败：${e.message}` }; }
     };
-    const plan = queuePlan({ capacity, config, environments, pool: readPool().state, ledger: readLedger(), handoffs: state.pendingHandoffs, check });
+    const plan = queuePlan({ capacity, config, environments, pool: readPool().state, ledger: readLedger(), handoffs: state.pendingHandoffs, managedThreads: state.managedThreads, check });
     const out = { budget: plan.budget, dryRun, modelSelection, handoffs: [], launched: [], dropped: plan.dropped, recheck: plan.recheck };
     for (const x of plan.handoffPlan) out.handoffs.push({ source: x.handoff.sourceLink, target: x.target, ...(x.blocked ? { blocked: x.blocked } : {}) });
     const launches = plan.picks;

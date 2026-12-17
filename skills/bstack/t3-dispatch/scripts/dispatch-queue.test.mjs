@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { consumed, freshnessOf, idleOf, launchHandoff, launchOf, queuePlan } from "./dispatch-queue.mjs";
 
+import { putHandoff, resolveHandoff } from "../../t3-patrol/scripts/patrol-state.mjs";
+
 const MUS = "host/o/mus";
 const TMA = "host/o/tma";
 const NOW = Date.parse("2026-11-02T00:00:00Z");
@@ -21,6 +23,49 @@ const env = (id, free, poolByRepo = { [MUS]: "heavy", [TMA]: "general" }) => ({
 const entry = (id, extra = {}) => ({ id, ref: `INT-${id}`, title: `题 ${id}`, state: "ready", deferredBy: "capacity", scope: "s", reason: "r", nextCheck: "n",
   checkedAt: new Date(NOW - 3600000).toISOString(), issueUpdatedAt: "2026-11-01T00:00:00Z", source: { head: "h", paths: ["p"] }, devices: ["pc"], evidenceRefs: ["e"], ...extra });
 const plan = (over) => queuePlan({ capacity: { environments: [env("e-pc", [1, 1])] }, config, environments, pool: { repos: {} }, ledger: [], now: NOW, ...over });
+
+const relay = (id, title, extra = {}) => ({
+  canonicalKey: MUS, sourceEnvironmentId: "src", sourceThreadId: id, sourceLink: "source-" + id,
+  waitingSince: new Date(NOW + id * 1000).toISOString(), task: title, handoffRef: "merged", blocker: "排队",
+  targetEnvironmentId: "e-pc", launch: { title, projectId: "e-pc-mus", message: title }, ...extra,
+});
+
+test("首版与修订从不同来源同时交接：同目标有两空位也只派一条，独立端仍可接", () => {
+  const base = relay("1", "INT-12 首版");
+  const edit = relay("2", "INT-12 新反馈");
+  const pc = env("e-pc", [3, 0]);
+  const candidates = [edit, { targetEnvironmentId: "e-mini", launch: { ...edit.launch, projectId: "e-mini-mus" } }];
+  const handoffs = [{ ...edit, candidates }, base, relay("3", "INT-13 其他需求")];
+  const result = (free) => plan({ capacity: { environments: [pc, env("e-mini", [free, 0])] }, handoffs });
+  const p = result(0);
+  assert.deepEqual(p.handoffPlan.filter(x => x.slot).map(x => x.handoff.sourceThreadId), ["1", "3"]);
+  assert.match(p.handoffPlan[1].blocked, /同需求同目标已有前序/);
+  const alternative = result(1).handoffPlan[1];
+  assert.equal(alternative.slot.environmentId, "e-mini");
+  assert.match(alternative.handoff.launch.message, /后续建线前须复核.*source-1/);
+});
+
+test("修订先排队时 waitFor 让首版先行；接手销账后仍须匹配最近目标和证据", () => {
+  const base = relay("2", "INT-12 首版");
+  const edit = relay("1", "不同标题", { issueRef: "int-12" });
+  edit.launch.waitFor = "首版合入";
+  const p = plan({ handoffs: [base, edit] });
+  assert.match(p.handoffPlan[0].blocked, /首版合入/);
+  assert.ok(p.handoffPlan[1].slot);
+  delete edit.launch.waitFor;
+  const state = {};
+  putHandoff(state, { ...base, launchedThreadLink: "t3-thread://v2/e-pc/base" });
+  const next = () => plan({ handoffs: [...state.pendingHandoffs, edit], managedThreads: state.managedThreads }).handoffPlan[0];
+  assert.match(next().blocked, /已有前序/);
+  resolveHandoff(state, { ...base, outcome: "accepted", evidenceRef: "已开始工作" });
+  assert.match(next().blocked, /待核前序交付.*base/);
+  edit.launch.after = { threadId: "old", evidenceRef: "merged #1" };
+  assert.ok(next().blocked);
+  edit.launch.after = { threadId: "base", evidenceRef: "" };
+  assert.throws(() => putHandoff(state, edit), /evidenceRef/);
+  edit.launch.after.evidenceRef = "merged #2";
+  assert.ok(next().slot);
+});
 
 test("巡检出队固定用 DeepSeek medium，独立出队保留派活配置", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "dispatch-model-"));

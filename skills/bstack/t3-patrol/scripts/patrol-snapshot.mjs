@@ -16,7 +16,7 @@ import { capacityOf, countsCapacity, isReviewBot, occupancyDecision } from "./pa
 export { isReviewBot } from "./patrol-capacity.mjs";
 import { call, connect, hasSession, NO_SESSION, pool } from "./t3-mcp.mjs";
 import { configure as configurePr, prLiveOf } from "./pr-live.mjs";
-import { loadState, managedThreadsOf, threadKey } from "./patrol-state.mjs";
+import { handoffKey, latestHandoffOwners, loadState, managedThreadsOf, threadKey } from "./patrol-state.mjs";
 import { inspectMaintenance } from "./patrol-maintenance.mjs";
 import { bgKillsOf, fullRoundOf, triageOf, WAIT_MARK } from "./patrol-triage.mjs";
 
@@ -762,7 +762,13 @@ export async function runSnapshot({ self = null, tail = 4, chars = 600, concurre
   for (const u of unreachable) Object.assign(u, aliasOf.get(u.environmentId) ?? {});
   const triage = capacityOnly ? undefined : { full: round.full, ...(round.full ? { reason: round.reason } : { since: round.since }) };
   const lastRound = state.lastRound ? { at: state.lastRound.at } : null;
-  return { generatedAt, localEnvironmentId: links.environmentId, config, lastRound, pendingHandoffs: state.pendingHandoffs, triage, environmentsFile, unreachable, environments };
+  const owners = latestHandoffOwners(state.managedThreads);
+  const handoffPredecessors = state.pendingHandoffs.filter((h) => !h.launchedThreadLink).flatMap((h) =>
+    (h.candidates ?? [h]).flatMap((target) => {
+      const threadId = owners.get(handoffKey(h, target));
+      return threadId ? [{ source: h.sourceLink, environmentId: target.targetEnvironmentId, threadId }] : [];
+    }));
+  return { generatedAt, localEnvironmentId: links.environmentId, config, lastRound, pendingHandoffs: state.pendingHandoffs, handoffPredecessors, triage, environmentsFile, unreachable, environments };
 }
 
 async function main() {

@@ -23,7 +23,7 @@ description: 补货题库并出队建工作树线程派活。给设备派任务�
 刷新 `$T-cap.json` 后 `node $S/dispatch-queue.mjs --capacity $T-cap.json [--user] > $T-queue.json`；点名问题写计划跑 `node $S/dispatch-launch.mjs --plan <文件>`。
 
 ### 出队结果
-- `handoffs[].blocked`：「等你授权」不建线不占池→「需要你决定」；余列目标设备/池（不可达列环境）与原因。
+- `handoffs[].blocked`：「等你授权」不建线不占池→「需要你决定」；「同需求同目标已有前序」「待前序」「待核前序交付」按[目标端前序](../t3-patrol/references/handoff.md#目标端前序)留队复核；余列目标设备/池（不可达列环境）与原因。
 - `launched[]`：pending 保认领/台账算成功（下轮巡检核）；duplicate 已移库附 link；error 核验/查重失败未认领、主问题认领失败=已认领、明确/run 失败已归还留库、响应丢失保认领与 clientRequestId 暂不出队交补货 ledgerStale 对账。恢复：巡检走 [recovery.md#重试](../t3-patrol/references/recovery.md#重试)，独立走「派活模型」；已建线原线续跑，恢复后重认领归还项并 record。
 - dropped 已移库、recheck 改待核；idle 逐池转述余位与 reason。交接/派出须有 link+回读态或 error+归还；额度失败补救一次或记证据。
 

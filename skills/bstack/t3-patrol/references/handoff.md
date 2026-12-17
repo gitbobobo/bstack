@@ -4,9 +4,17 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 
 ## 待交接队列
 实施段以目标线实际接手为准；纯验收按下方「纯验收」等回传。`pendingHandoffs` 按来源环境+线程去重；dispatch-queue 有位给带 launch 项建线回写 `launchedThreadLink`（占 1 位），needsUser 不建线不占池：
-- **入账**：写 handoff（schema 见 [研判](judge.md#4-输出格式)；`waitingSince` 为收尾 ISO；就绪无 needsUser 写 `targetEnvironmentId`+`launch`，无序多目标写 `candidates`）；更新原样带 `launchedThreadLink`（原 `waitingSince` 保留）。**不因「同设备有更早排队项」或「共享设备可能占用」而省略 `launch`/`candidates`**——出队脚本按 `waitingSince` 与池容量自动排队，共享设备由新线程启动后按锁协调。
-- **复核**：已建线→按本段类型核实接手或回传后走「结案门槛」（建线≠接手；准备失败走 [工作树准备失败](recovery.md#工作树准备失败) 留队）；未建线→授权到位去 needsUser 补 launch；目标池有空位唤醒时，对照 `context.openThreads` 核实旧 `blocker` 提及的前序线程是否仍在途——前序已不在 `openThreads`（已合/已结）即视为解除，立即补 `launch`/`candidates`，禁照抄旧 `blocker`；单目标卡在满载池且来源仍有其他无序设备时，改写为 `candidates[]` 让空闲设备先接。
+- **入账**：写 handoff（schema 见 [研判](judge.md#4-输出格式)；`waitingSince` 为收尾 ISO；就绪无 needsUser 写 `targetEnvironmentId`+`launch`，无序多目标写 `candidates`）；更新原样带 `launchedThreadLink`（原 `waitingSince` 保留）。**不因「同设备有更早排队项」或「共享设备可能占用」而省略 `launch`/`candidates`**——出队脚本先核[目标端前序](#目标端前序)，再按 `waitingSince` 与池容量排队，共享设备由新线程启动后按锁协调。
+- **复核**：已建线→按本段类型核实接手或回传后走「结案门槛」（建线≠接手；准备失败走 [工作树准备失败](recovery.md#工作树准备失败) 留队）；未建线→授权到位去 needsUser 补 launch；空位只解除容量阻塞，涉及版本依赖按[目标端前序](#目标端前序)复核；单目标卡在满载池且来源仍有其他无序设备时，改写为 `candidates[]` 让空闲设备先接。
 - **销账**：`handoffResolve` 指接手活动、验收回执或撤销原文。
+
+## 目标端前序
+用户验收首版后再提修改，来源端已合修订 PR，不代表目标端已有首版。**无序只在同一轮修改的就绪目标间成立**。
+
+1. 入队和审批时合看同仓旧队列、本轮各批交接、在途线程与关联 PR。按需求和实际写入范围（含跨设备共享代码）逐端还原「首版 → 修订 → 验收」，用用户反馈、PR 基线与目标主分支核顺序。不同来源、标题或 PR 号也可能是同一条链。handoff 有来源问题填稳定的 `issueRef`（如 `INT-123`）；无单的关联轮次沿用同一首版 PR 标识。
+2. 每个目标单独判：前序未交付或缺证，在对应 `launch.waitFor` 写前序链接与解除条件（含 candidates 内的 launch），留队不占位。只在提示词或 blocker 里写等待不会拦建线。即使修订先入队，也先放行首版；其余已就绪端可先接，转交时保留未就绪端的依赖和验收要求。
+3. 复核 `context.handoffPredecessors` 或出队「待核前序交付」所指目标线程，查本段 PR 实际合并及目标主分支包含的改动（纯验收查回传）。接手销账、线程消失、检查绿均非合并证据。证齐移除 waitFor，写 `launch.after:{threadId,evidenceRef}`（最近目标线程 ID、PR/合并提交或回执）；已撤销或确属独立范围也须给依据。更新提示词从含前序的主分支只做剩余差异。已全部覆盖则按实际接手/验收证据销账，先核其余端去向。
+4. 若已重复建线，先核两边差异，暂停对重叠段的自动推进和合并，保留未覆盖项；关闭 PR、删分支按原授权边界处理。
 
 ## 关联与分流
 - 合并/收尾缺 PR 关联→核原任务与汇报 URL/仓/归属，加 `link_pull_request` 再核收尾（标题 PR 号仅线索；证据不足留线）。
@@ -19,8 +27,8 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 
 ## 有提示词时
 1. **目标环境**：有设备名直用；仅技术栈按环境与仓分工映射；列出多个无明确先后依赖的平台/设备时，全部映射到 `candidates[]` 由出队按空位动态挑（多端先后顺序绝不写 `needsUser`）。仅当完全无法映射到环境时才留来源或写 `needsUser`。
-2. **查重**：目标 `t3_thread_search` 搜 PR 号与来源 id，已有接手直接验收不入账。
-3. **launch**：`projectId` 从目标 `t3_project_list`（翻完分页）匹配 `canonicalKey`；`title` 按 [命名](naming.md)；`message` 原样贴提示词（保首行斜杠命令）末加 `> 交接自 <来源 link>`。多段后续按依赖区分（未明写先后依赖的默认按无序处理）：
+2. **查重**：按[目标端前序](#目标端前序)查需求号、功能与来源，目标 `t3_thread_search` 核接手范围；同一增量已有接手直接验收不重复入账。
+3. **launch**：`projectId` 从目标 `t3_project_list`（翻完分页）匹配 `canonicalKey`；`title` 按 [命名](naming.md)；`message` 原样贴提示词（保首行斜杠命令）末加 `> 交接自 <来源 link>`。多段后续按依赖区分（先核跨轮依赖）：
    - **单目标或有序多段**：写 `targetEnvironmentId` + `launch`；有序多段只建首段，注明下一台设备（实施段合并后接力，纯验收回传后接力）。
    - **无序多段（任一候选设备先接均可，一次仍只接 1 棒）**：省略 `targetEnvironmentId`/`launch`，改写 `candidates:[{targetEnvironmentId,label,launch:{projectId,title,message,verificationOnly?}}]`（不手写 `> 后续：`）；出队自动挑余位最多的空闲候选建线，并把其余候选自动附到 `> 后续：` 传递。
    建线脚本补 `/t3-orchestrator`（`verificationOnly` 改补原线程回传指令），研判不补。遗留入 summary 标去向。

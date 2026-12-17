@@ -85,9 +85,42 @@ function handoffTarget(entry) {
   return match && match[1] === entry.targetEnvironmentId ? { environmentId: match[1], threadId: match[2] } : null;
 }
 
+// 来源 PR 和线程会换，交接顺序按仓库、需求和目标设备追踪。旧队列从交接标题恢复需求号。
+export function handoffKey(h, target = h) {
+  const issue = h.issueRef?.trim() || target.launch?.title?.match(/^\s*([A-Z][A-Z0-9]*-\d+)\b/i)?.[1];
+  return issue && JSON.stringify([h.canonicalKey.toLowerCase(), issue.toUpperCase(), target.targetEnvironmentId]);
+}
+
+export function latestHandoffOwners(managedThreads = []) {
+  const owners = new Map();
+  for (const t of managedThreads) {
+    if (t.handoffKey) owners.set(t.handoffKey, t.threadId);
+  }
+  return owners;
+}
+
+function rememberTarget(state, h) {
+  const target = handoffTarget(h);
+  if (!target) return;
+  const managed = state.managedThreads ??= [];
+  let record = managed.find((x) => x.environmentId === target.environmentId && x.threadId === target.threadId);
+  if (!record) {
+    record = target;
+    managed.push(record);
+  }
+  const key = handoffKey(h);
+  if (key) record.handoffKey = key;
+}
+
 function validateLaunch(launch, prefix = "launch") {
   for (const key of ["projectId", "title", "message"]) {
     if (typeof launch?.[key] !== "string" || !launch[key].trim()) throw new Error(`${prefix} 缺少 ${key}`);
+  }
+  if (launch.waitFor != null && (typeof launch.waitFor !== "string" || !launch.waitFor.trim())) throw new Error(`${prefix}.waitFor 须写明前置条件`);
+  if (launch.after != null) {
+    for (const field of ["threadId", "evidenceRef"]) {
+      if (typeof launch.after[field] !== "string" || !launch.after[field].trim()) throw new Error(`${prefix}.after 缺少 ${field}`);
+    }
   }
   if (Object.hasOwn(launch, "verificationOnly") && typeof launch.verificationOnly !== "boolean") throw new Error(`${prefix}.verificationOnly 必须是布尔值`);
 }
@@ -101,6 +134,7 @@ export function putHandoff(state, entry) {
   if (!hasTarget && !hasCandidates) throw new Error("交接缺少 targetEnvironmentId 或非空 candidates");
   if (entry.launchedThreadLink != null && !hasTarget) throw new Error("已建线交接缺少 targetEnvironmentId");
   if (!Number.isFinite(Date.parse(entry.waitingSince))) throw new Error("waitingSince 必须是日期");
+  if (entry.issueRef != null && (typeof entry.issueRef !== "string" || !entry.issueRef.trim())) throw new Error("issueRef 必须是非空字符串");
   if (entry.launch != null) validateLaunch(entry.launch);
   if (entry.candidates != null) {
     if (!Array.isArray(entry.candidates) || !entry.candidates.length) throw new Error("candidates 必须是非空数组");
@@ -123,14 +157,11 @@ export function putHandoff(state, entry) {
   const i = pending.findIndex((x) => x.sourceEnvironmentId === entry.sourceEnvironmentId && x.sourceThreadId === entry.sourceThreadId);
   // 更新阻塞或目标时保留本机释放凭据；显式 sourceRelease:null 可撤回。
   const next = { ...entry, waitingSince: i < 0 ? entry.waitingSince : pending[i].waitingSince };
+  if (i >= 0 && pending[i].issueRef && !next.issueRef) next.issueRef = pending[i].issueRef;
   if (i >= 0 && !Object.hasOwn(entry, "sourceRelease") && Object.hasOwn(pending[i], "sourceRelease")) next.sourceRelease = pending[i].sourceRelease;
   if (i < 0) pending.push(next);
   else pending[i] = next;
-  const target = handoffTarget(next);
-  if (target) {
-    const managed = state.managedThreads ??= [];
-    if (!managed.some((x) => x.environmentId === target.environmentId && x.threadId === target.threadId)) managed.push(target);
-  }
+  rememberTarget(state, next);
 }
 
 export function resolveHandoff(state, entry) {
@@ -138,13 +169,7 @@ export function resolveHandoff(state, entry) {
     throw new Error("交接销账需要来源身份、outcome（accepted/cancelled）及 evidenceRef");
   }
   // 先固化旧队列中的目标归属，再销账，避免下一轮目标线程丢失巡检归属。
-  for (const h of state.pendingHandoffs ?? []) {
-    const target = handoffTarget(h);
-    if (target) {
-      const managed = state.managedThreads ??= [];
-      if (!managed.some((x) => x.environmentId === target.environmentId && x.threadId === target.threadId)) managed.push(target);
-    }
-  }
+  for (const h of state.pendingHandoffs ?? []) rememberTarget(state, h);
   state.pendingHandoffs = (state.pendingHandoffs ?? []).filter((x) => x.sourceEnvironmentId !== entry.sourceEnvironmentId || x.sourceThreadId !== entry.sourceThreadId);
 }
 
