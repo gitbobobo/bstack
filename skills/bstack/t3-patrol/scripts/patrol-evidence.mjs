@@ -294,32 +294,38 @@ export async function deviceCheckOf(threadId, environmentId, { localEnvironmentI
   return deviceCheckFromActivity(items, { readToTail, threadId });
 }
 
-export async function threadEvidence(spec, { items = 30, chars = 1500, messageChars = null, after = null, queue = false, devices = false, localEnvironmentId = null } = {}) {
+export async function threadEvidence(spec, { items = 30, chars = 1500, messageChars = null, after = null, queue = false, devices = false, localEnvironmentId = null, read = call } = {}) {
   const [threadId, environmentId] = splitAt(spec);
   const scope = environmentId ? { environmentId } : {};
   try {
     // 显式 afterPosition:-1 取首条用户消息（默认不传游标时 T3 从最新端倒序返回）。
-    const head = await call("t3_thread_read", { threadId, afterPosition: -1, limit: 1, maxCharsPerItem: 6000, ...scope });
+    const head = await read("t3_thread_read", { threadId, afterPosition: -1, limit: 1, maxCharsPerItem: 6000, ...scope });
     const t = head.thread;
-    let start = after ?? Math.max(0, (t.itemCount ?? 0) - items * 2);
-    const got = [];
+    // MCP 按响应体积裁页，不能从 itemCount 推算起点再赌十页够读到尾部。
     const rawActivity = [];
-    let readToTail = false;
     const msgChars = messageChars ?? Math.max(chars, 4000);
     const activityChars = Math.max(devices ? 4000 : chars, msgChars);
+    let cursor = after;
+    let readToTail = false;
     for (let guard = 0; guard < 10; guard++) {
-      const r = await call("t3_thread_read", { threadId, view: "activity", afterPosition: start, limit: 50, maxCharsPerItem: activityChars, ...scope });
-      rawActivity.push(...r.items);
-      got.push(...r.items.filter((i) => i.type !== "reasoning"));
-      if (!r.hasMore || r.nextPosition == null) {
-        readToTail = true;
-        break;
+      const paging = cursor == null ? {} : after == null ? { beforePosition: cursor } : { afterPosition: cursor };
+      const r = await read("t3_thread_read", { threadId, view: "activity", ...paging, limit: 50, maxCharsPerItem: activityChars, ...scope });
+      if (after != null) {
+        rawActivity.push(...r.items);
+        if (!r.hasMore || r.nextPosition == null || r.nextPosition <= cursor) break;
+        cursor = r.nextPosition;
+        continue;
       }
-      start = r.nextPosition;
+      if (!guard) readToTail = !r.hasMore && (r.items.length > 0 || t.itemCount === 0);
+      rawActivity.unshift(...r.items);
+      const earlier = r.earlierPosition;
+      if (rawActivity.length >= items * 2 || !earlier || (cursor != null && earlier >= cursor)) break;
+      cursor = earlier;
     }
+    const got = rawActivity.filter((i) => i.type !== "reasoning");
     const [queueItems, deviceCheck] = await Promise.all([
       queue ? queueOf(threadId, scope) : null,
-      devices ? deviceCheckOf(threadId, environmentId, { localEnvironmentId, tailItems: rawActivity, readToTail: after == null && readToTail }) : null,
+      devices ? deviceCheckOf(threadId, environmentId, { localEnvironmentId, tailItems: rawActivity, readToTail, read }) : null,
     ]);
     return {
       threadId,

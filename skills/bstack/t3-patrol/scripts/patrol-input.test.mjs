@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { deviceCheckFromActivity, deviceCheckLocal, deviceCheckOf, parseArgs, threadInputs } from "./patrol-evidence.mjs";
+import { deviceCheckFromActivity, deviceCheckLocal, deviceCheckOf, parseArgs, threadEvidence, threadInputs } from "./patrol-evidence.mjs";
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "patrol-input-"));
@@ -83,6 +83,27 @@ test("批量调用逐条执行，坏条目单独失败，结果可直接作补�
   assert.deepEqual(JSON.parse(batchOut).calls.map((c) => c.ok), [true, false, false]);
   assert.equal(threadInputs(JSON.parse(batchOut))[0].threadId, "active");
   assert.equal(threadInputs(JSON.parse(batchOut))[0].environmentId, "e");
+});
+
+test("长输出裁页从最新活动倒读，保留尾部新开的设备；显式 after 仍向前读", async () => {
+  const read = async (_, args) => {
+    const thread = { itemCount: 1217 };
+    if (!args.view) return { thread, items: [] };
+    const position = args.afterPosition != null ? args.afterPosition + 1 : (args.beforePosition ?? 1217) - 1;
+    const title = position === 1215 ? "device_open" : "device_list";
+    const text = JSON.stringify({ input: {}, output: { open: [] } });
+    const item = { position, type: "dynamic_tool", title, text, status: "completed" };
+    if (position === 1216) item.type = "checkpoint";
+    return { items: [item], earlierPosition: position, nextPosition: position, hasMore: args.afterPosition != null && position < 1216 };
+  };
+  const opts = { read, devices: true, items: 30 };
+  const tail = await threadEvidence("t@remote", opts);
+  assert.equal(tail.activity.at(-1).pos, 1216);
+  assert.equal(tail.deviceCheck.openAfterLastList, true);
+  assert.equal(tail.deviceCheck.verified, false);
+  const partial = await threadEvidence("t@remote", { ...opts, after: 1213 });
+  assert.deepEqual(partial.activity.map(i => i.pos), [1214, 1215, 1216]);
+  assert.equal(partial.deviceCheck.needsReadback, true);
 });
 
 test("远端长清单只续读最新一条；旧空回执不能掩盖新回执缺页", async () => {

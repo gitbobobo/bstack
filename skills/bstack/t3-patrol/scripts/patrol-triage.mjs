@@ -61,7 +61,8 @@ function handoffReasonsOf(c, { thresholds, now, hold }) {
   }
   // 等用户授权的交接由报告直接呈报「需要你决定」，不每轮重判；到期或来源变化再复核。
   if (h.needsUser) return ["待交接等用户决定"];
-  // 已写 launch 或 candidates 且无 needsUser 的就绪交接由 dispatch-queue 自动按空位建线，不每轮唤醒研判。
+  // 容量等待可静默，前序缺证却只能由研判解除。
+  if (c.needsPredecessor) return ["待核前序交付"];
   if (h.launch || h.candidates?.length) return ["待交接排队建线"];
   // 未写 launch 的阻塞交接：目标仓库所在池出现空位时立即唤醒复核阻塞是否已解除（无 hold 时原样报「待交接未销账」）。
   if (c.handoffTargetPoolReady && hold?.recheckAt) return ["交接目标池有空位"];

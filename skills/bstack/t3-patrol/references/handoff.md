@@ -13,7 +13,7 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 
 1. 入队和审批时合看同仓旧队列、本轮各批交接、在途线程与关联 PR。按需求和实际写入范围（含跨设备共享代码）逐端还原「首版 → 修订 → 验收」，用用户反馈、PR 基线与目标主分支核顺序。不同来源、标题或 PR 号也可能是同一条链。handoff 有来源问题填稳定的 `issueRef`（如 `INT-123`）；无单的关联轮次沿用同一首版 PR 标识。
 2. 每个目标单独判：前序未交付或缺证，在对应 `launch.waitFor` 写前序链接与解除条件（含 candidates 内的 launch），留队不占位。只在提示词或 blocker 里写等待不会拦建线。即使修订先入队，也先放行首版；其余已就绪端可先接，转交时保留未就绪端的依赖和验收要求。
-3. 复核 `context.handoffPredecessors` 或出队「待核前序交付」所指目标线程，查本段 PR 实际合并及目标主分支包含的改动（纯验收查回传）。接手销账、线程消失、检查绿均非合并证据。证齐移除 waitFor，写 `launch.after:{threadId,evidenceRef}`（最近目标线程 ID、PR/合并提交或回执）；已撤销或确属独立范围也须给依据。更新提示词从含前序的主分支只做剩余差异。已全部覆盖则按实际接手/验收证据销账，先核其余端去向。
+3. 每轮先核 `context.handoffPredecessors` 与 `launch.waitFor`，池满也核。前序 ID 等于来源 ID 时，用本线交付证据核上一棒，仍须写 `after`。查本段 PR 实际合并及目标主分支包含的改动（纯验收查回传）。接手销账、线程消失、检查绿均非合并证据。证齐移除 waitFor，写 `launch.after:{threadId,evidenceRef}`（最近目标线程 ID、PR/合并提交或回执）；已撤销或确属独立范围也须给依据。更新提示词从含前序的主分支只做剩余差异。已全部覆盖则按实际接手/验收证据销账，先核其余端去向。
 4. 若已重复建线，先核两边差异，暂停对重叠段的自动推进和合并，保留未覆盖项；关闭 PR、删分支按原授权边界处理。
 
 ## 关联与分流
@@ -47,5 +47,5 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 ### 一次补齐
 合看原收尾全文与后续补充回执；核设备、核单等短回复不替代原交接。逐项分流：
 1. **已有证据**：仅信本线无过滤 `device_list` 成功 `open:[]` 且之后无新开或在途操作。`deviceCheck.verified` → 复用 `evidenceRef` 作 `deviceRef`。全齐当轮 settle，在队同写 `handoffResolve`。
-2. **待补读**：`needsReadback`、缺设备证据或回复称已核却未验证，先用 `commands.evidence --devices` 补读尾部（不传 `--after`）。仍截断、在途或已发要求实际调用的单项核验且无新开 → 留线记 `blocker`、原位置与恢复条件，不重发也不放行。
+2. **待补读**：`needsReadback`、缺设备证据或回复称已核却未验证，先用 `commands.evidence --devices` 补读尾部（不传 `--after`）。以本次 `deviceCheck` 重判：已读到尾部但未见清单走下一步；仍截断、在途或已发要求实际调用的单项核验且无新开 → 留线记 `blocker`、原位置与恢复条件，不重发也不放行。
 3. **待补做**：合并全部可执行缺项，`action:"send"` 只发一条。按首个缺项选覆盖余项的固定消息：来源问题 `maintenanceIssueCloseoutMessage` → 留壳 `maintenanceCleanupMessage` → 仅缺设备 `maintenanceDeviceCheckMessage`（无回执、非全量、仍占或之后新开时实查一次；旧指令允许复用不算实查）。纳管线另有必交事项时一并写入。`waitFor` 列全缺项；已建线的接手记录保留到结案再销账；撤销或队外接手及时销账以免重复建线。

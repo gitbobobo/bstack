@@ -16,7 +16,7 @@ import { capacityOf, countsCapacity, isReviewBot, occupancyDecision } from "./pa
 export { isReviewBot } from "./patrol-capacity.mjs";
 import { call, connect, hasSession, NO_SESSION, pool } from "./t3-mcp.mjs";
 import { configure as configurePr, prLiveOf } from "./pr-live.mjs";
-import { handoffKey, latestHandoffOwners, loadState, managedThreadsOf, threadKey } from "./patrol-state.mjs";
+import { uncheckedOwner, latestHandoffOwners, loadState, managedThreadsOf, threadKey } from "./patrol-state.mjs";
 import { inspectMaintenance } from "./patrol-maintenance.mjs";
 import { bgKillsOf, fullRoundOf, triageOf, WAIT_MARK } from "./patrol-triage.mjs";
 
@@ -567,6 +567,9 @@ async function snapshotEnv(env, ctx) {
 function finalizeEnv(raw, ctx, { targetBySource, envCapacityById }) {
   const { env, now, top, owned, enriched, occupying, capacity, projects, patrolExcluded, maintenance: rawMaintenance } = raw;
   const sinceMs = ctx.round.full ? null : (Date.parse(ctx.round.since ?? "") || null);
+  const owners = latestHandoffOwners(ctx.state.managedThreads);
+  const needsPredecessor = (h) => h && !h.launchedThreadLink && !h.needsUser &&
+    (h.candidates ?? [h]).some((target) => target.launch?.waitFor || uncheckedOwner(owners, h, target));
   const attachHandoff = (item, key) => {
     const pendingHandoff = item.pendingHandoff ?? ctx.state.pendingHandoffs.find((h) => h.sourceEnvironmentId === env.environmentId && h.sourceThreadId === item.id);
     const handoffTarget = pendingHandoff ? targetBySource.get(key) ?? null : null;
@@ -583,7 +586,7 @@ function finalizeEnv(raw, ctx, { targetBySource, envCapacityById }) {
     const key = threadKey(env.environmentId, m.id);
     const { pendingHandoff, handoffTarget, handoffTargetPoolReady } = attachHandoff(m, key);
     const updatedMs = Date.parse(m.updatedAt ?? "") || 0;
-    const handoffWake = Boolean(handoffTarget?.hasWorkActivity || handoffTargetPoolReady || pendingHandoff?.needsUser);
+    const handoffWake = Boolean(needsPredecessor(pendingHandoff) || handoffTarget?.hasWorkActivity || handoffTargetPoolReady || pendingHandoff?.needsUser);
     const heldMerged = Boolean(
       (m.mergedIdle || m.baselineReview || pendingHandoff) && !m.openPrIdle && !m.fault && !m.needsRename && !m.error && !handoffWake
       && m.hold?.recheckAt && Date.parse(m.hold.recheckAt) > now
@@ -609,6 +612,7 @@ function finalizeEnv(raw, ctx, { targetBySource, envCapacityById }) {
       const { pendingHandoff, handoffTarget, handoffTargetPoolReady } = attachHandoff(x, key);
       const candidate = {
         ...x,
+        ...(needsPredecessor(pendingHandoff) ? { needsPredecessor: true } : {}),
         ...(pendingHandoff ? { pendingHandoff } : {}),
         ...(handoffTarget ? { handoffTarget } : {}),
         ...(handoffTargetPoolReady ? { handoffTargetPoolReady } : {}),
@@ -765,7 +769,7 @@ export async function runSnapshot({ self = null, tail = 4, chars = 600, concurre
   const owners = latestHandoffOwners(state.managedThreads);
   const handoffPredecessors = state.pendingHandoffs.filter((h) => !h.launchedThreadLink).flatMap((h) =>
     (h.candidates ?? [h]).flatMap((target) => {
-      const threadId = owners.get(handoffKey(h, target));
+      const threadId = uncheckedOwner(owners, h, target);
       return threadId ? [{ source: h.sourceLink, environmentId: target.targetEnvironmentId, threadId }] : [];
     }));
   return { generatedAt, localEnvironmentId: links.environmentId, config, lastRound, pendingHandoffs: state.pendingHandoffs, handoffPredecessors, triage, environmentsFile, unreachable, environments };

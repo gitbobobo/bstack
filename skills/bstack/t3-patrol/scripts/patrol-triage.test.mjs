@@ -173,6 +173,9 @@ test("待交接精细分诊：就绪待建线/等待中可压制，目标进展/
   assert.equal(triageOf(queued, { since, thresholds, now: NOW, hold }).triage, "quiet");
   const queuedMulti = { ...base, pendingHandoff: { candidates: [{ targetEnvironmentId: "pc", launch: { projectId: "p", title: "t", message: "m" } }] } };
   assert.equal(triageOf(queuedMulti, { since, thresholds, now: NOW, hold }).triage, "quiet");
+  for (const entry of [queued, queuedMulti]) {
+    assert.deepEqual(triageOf({ ...entry, needsPredecessor: true }, { since, thresholds, now: NOW, hold }).triageReasons, ["待核前序交付"]);
+  }
   // 等用户决定：有 hold 时静默（由报告直接呈报 needsUser）
   const ask = { ...base, pendingHandoff: { targetEnvironmentId: "pc", needsUser: "生产授权" } };
   assert.equal(triageOf(ask, { since, thresholds, now: NOW, hold }).triage, "quiet");

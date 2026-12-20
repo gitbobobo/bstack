@@ -24,7 +24,7 @@ import { labelPolicy } from "./dispatch-labels.mjs";
 import { applyPatch, readPool, removeIds, stockOf } from "./candidate-pool.mjs";
 import { launchConfigFor, launchOne } from "./dispatch-launch.mjs";
 import { configDir, loadEnvironments, PATROL_MODEL } from "../../t3-patrol/scripts/patrol-config.mjs";
-import { handoffKey, latestHandoffOwners, loadState, putHandoff, saveState } from "../../t3-patrol/scripts/patrol-state.mjs";
+import { handoffKey, latestHandoffOwners, uncheckedOwner, loadState, putHandoff, saveState } from "../../t3-patrol/scripts/patrol-state.mjs";
 import { call, connect, hasSession, NO_SESSION } from "../../t3-patrol/scripts/t3-mcp.mjs";
 
 const lower = (s) => String(s ?? "").toLowerCase();
@@ -78,8 +78,8 @@ function handoffGate(handoffs, managedThreads) {
     if (!key) return;
     if (earlier.has(key)) return '同需求同目标已有前序：' + earlier.get(key);
     earlier.set(key, h.sourceLink);
-    const owner = owners.get(key);
-    if (owner && !(launch?.after?.threadId === owner && launch.after.evidenceRef?.trim())) {
+    const owner = uncheckedOwner(owners, h, target);
+    if (owner) {
       return '待核前序交付：' + threadLink(targetEnvironmentId, owner);
     }
   };

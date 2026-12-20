@@ -99,6 +99,13 @@ export function latestHandoffOwners(managedThreads = []) {
   return owners;
 }
 
+// 分诊与出队共用同一份前序凭据；来源本身也可能是目标设备的上一棒。
+export function uncheckedOwner(owners, h, target) {
+  const owner = owners.get(handoffKey(h, target));
+  const after = target.launch?.after;
+  return owner && !(after?.threadId === owner && after.evidenceRef?.trim()) ? owner : null;
+}
+
 function rememberTarget(state, h) {
   const target = handoffTarget(h);
   if (!target) return;
