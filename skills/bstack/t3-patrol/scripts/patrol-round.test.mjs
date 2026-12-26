@@ -60,7 +60,7 @@ test("设备单项核验：已有证据、待补读或已经发过就阻断，�
 });
 
 const modelSelection = { instanceId: "opencode", model: "cpa/deepseek-v4.1-flash", options: { variant: "medium" } };
-const subagentModelSelection = { instanceId: "opencode", model: "cpa/deepseek-v4.1-flash", options: { variant: "low" } };
+const subagentModelSelection = { instanceId: "opencode", model: "cpa/deepseek-v4.1-flash", options: { variant: "medium" } };
 const cand = (id, triage, extra = {}) => ({ id, link: `<${id}>`, title: `T${id}`, triage, triageReasons: [], ...extra });
 const snap = (extra = {}) => ({
   generatedAt: "2026-11-02T00:00:00Z", lastRound: null, triage: { full: false, since: "x" },

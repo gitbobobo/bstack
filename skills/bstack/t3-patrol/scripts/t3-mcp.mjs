@@ -6,7 +6,20 @@ const ACP = !!(process.env.T3_ACP_MCP_ENDPOINT && process.env.T3_ACP_MCP_AUTHORI
 const URL_ = ACP ? process.env.T3_ACP_MCP_ENDPOINT : process.env.T3_MCP_URL;
 const AUTH = ACP ? process.env.T3_ACP_MCP_AUTHORIZATION : process.env.T3_MCP_BEARER_TOKEN && `Bearer ${process.env.T3_MCP_BEARER_TOKEN}`;
 
-export const hasSession = () => Boolean(URL_ && AUTH);
+const mode = process.env.BSTACK_OPENCODE_BRIDGE;
+let bridge;
+async function channel() {
+  if (!bridge) {
+    bridge = import("./opencode-bridge.mjs").then(async ({ openBridge }) => {
+      const b = await openBridge(mode);
+      console.error(JSON.stringify({ url: b.url, key: b.key, mode }));
+      process.once("beforeExit", b.finishSession);
+      return b;
+    });
+  }
+  return bridge;
+}
+export const hasSession = () => Boolean(URL_ && AUTH) || ["read", "write"].includes(mode);
 export const NO_SESSION =
   "缺少 T3 MCP 会话（T3_ACP_MCP_* 或 T3_MCP_URL / T3_MCP_BEARER_TOKEN，当前 harness 未向 shell 注入）：改用 MCP 工具按技能步骤手工取证。";
 
@@ -75,10 +88,12 @@ export async function rpc(method, params, attempt = 0, { timeoutMs = null } = {}
 }
 
 export async function connect(name) {
+  if (mode) { await channel(); return; }
   await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name, version: "1" } });
 }
 
 export async function call(name, args, opts = {}) {
+  if (mode) return (await channel()).call(name, args, opts);
   const r = await rpc("tools/call", { name, arguments: args }, 0, opts);
   if (r.isError) throw new Error(`${name}: ${r.content?.[0]?.text ?? "error"}`);
   return r.structuredContent ?? JSON.parse(r.content[0].text);

@@ -22,9 +22,14 @@ description: 巡检线程命名、故障与已收敛/已合并收尾，推进巡
 - **产出**：仅消息/监听/命名/交接/状态/派活与已获授权的[跨环境核单](references/handoff.md#跨环境核单)（排障/量资源/回收归目标）；技能与提示词只读，缺口记「建议改技能」。凭据进程内用只报认证结果；非 ASCII 请求体写 UTF-8 无 BOM 文件。
 
 ## 1. 开局
-`node <P>/patrol-round.mjs start > /tmp/t3-patrol-pack.json`（缺 currentThreadId 补 `--self <id>`；退出码 2 表示 Shell 缺 MCP 会话，按下文降级流程处理；派活启用时同步将各仓已关闭仍为 `todo`/`in_progress` 的 Fast Ship 问题置 `done`，`dry-run` 只查）。后续 review/run/finish 必传 `--dir "$DIR"`；`subagentModelSelection`（研判/补货 low）与 `modelSelection`（实现/交接/恢复 medium）禁混用；warnings→「例行复核」（含「设备对照」走 [设备对照](references/snapshot.md#设备对照)），errors→「阻塞」，unreachable/带 error 跳过记一笔。
+OpenCode 2 在已完成只读桥接验收的 MBPbobo 上，先读[临时桥接](references/opencode-bridge.md)，直接通过 Code Mode 桥接执行下列步骤。每条桥接命令单独用后台 Shell 启动并驱动到退出，首行连接信息放私有临时文件，用后删除，不输出密钥。start 用 write，review 直接运行，审批后 run 用 write。每次核对退出码和结果。授权、证据和审批门槛不变，桥接中断先核对回执，禁止重发不明写操作。
 
-### OpenCode 2 降级流程
+
+`node <P>/patrol-round.mjs start > /tmp/t3-patrol-pack.json`（缺 currentThreadId 补 `--self <id>`；退出码 2 表示 Shell 缺 MCP 会话，按下文兼容处理；派活启用时同步将各仓已关闭仍为 `todo`/`in_progress` 的 Fast Ship 问题置 `done`，`dry-run` 只查）。后续 review/run/finish 必传 `--dir "$DIR"`；`subagentModelSelection`（研判/补货 medium）与 `modelSelection`（实现/交接/恢复 medium）禁混用；warnings→「例行复核」（含「设备对照」走 [设备对照](references/snapshot.md#设备对照)），errors→「阻塞」，unreachable/带 error 跳过记一笔。
+
+### OpenCode 2 兼容处理
+
+可先按[临时桥接](references/opencode-bridge.md)验证只读容量快照。仅在当前宿主已验证 Code Mode 完整回填、各环境容量无误且授权齐全时，用桥接运行原流程。桥接不可用时按下段执行。
 Shell 缺会话时，先用当前线程的原生 T3 工具 `t3_environment_links`、`t3_thread_list`、`t3_thread_read` 按 [快照](references/snapshot.md) 和 [研判](references/judge.md) 查证，保持上面的权限边界。按环境报告异常与漏查项。没有脚本快照、容量和状态校验时不直接执行写操作或派活，列出未执行步骤及缺少的 MCP 会话。不要读取或转存其他线程的凭据。
 
 ## 2. 派子代理
@@ -40,7 +45,7 @@ Shell 缺会话时，先用当前线程的原生 T3 工具 `t3_environment_links
 2. `node <P>/patrol-round.mjs run --dir "$DIR"`（工具超时给 300 秒）：设备核验被拦先按 [结案门槛](references/handoff.md#结案门槛) 用原回执重判，证齐本轮改 settle；其余失败走 [恢复](references/recovery.md)；补救置 `results[i]=null` 重跑一次，仍败记阻塞与恢复条件。中断按原目录核对 `results` 与目标活动，已送达的补录回执，投递不明记失败留查，只续跑确认未执行项；保留原调用顺序和成功回执，不重做 review。每条调用有回执再派活。用语凭证据：已发送/排队（有 messageId/runId 未启）、已启动，执行待验证（running 或未证动作）、已执行/已完成（下轮见动作证据）。
 
 ## 5. 派活与 6. 记账汇报
-`dispatch.enabled` 假或固定模型额度未恢复→暂缓建线记原因，直跑 finish（无 `--dispatch`）。否则单命令（mode:auto 禁先 `--dry-run`，勿手工 t3_thread_read，勿 `&&` 短路 finish）：
+`dispatch.enabled` 假或固定模型额度未恢复→暂缓建线记原因，直跑 finish（无 `--dispatch`）。否则桥接模式逐条执行下方命令中的三步，分别使用 read（容量）、write（出队）、普通 Shell（finish）。容量失败或环境缺失不派活，出队失败照常 finish，仅在 dispatch.json 有效时传 --dispatch。普通模式单命令（mode:auto 禁先 `--dry-run`，勿手工 t3_thread_read，勿 `&&` 短路 finish）：
 ```bash
 C="$DIR/capacity.json";Q="$DIR/dispatch.json";node <P>/patrol-snapshot.mjs --capacity-only >"$C" && { node <t3-dispatch>/scripts/dispatch-queue.mjs --capacity "$C" --patrol >"$Q" || true; } && node <P>/patrol-round.mjs finish --dir "$DIR" $(node -e 'JSON.parse(require("fs").readFileSync(process.argv[1]))' "$Q" 2>/dev/null && echo --dispatch "$Q") >"$DIR/report.md"
 ```

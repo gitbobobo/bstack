@@ -24,11 +24,11 @@ export const PATROL_MODEL = Object.freeze({
   options: Object.freeze({ variant: "medium" }),
 });
 
-// 研判与补货子代理用低思考档位，避免高轮次推理膨胀；实现线程与故障恢复仍用 PATROL_MODEL。
+// 研判与补货沿用独立模型配置，与执行线程统一使用 medium。
 export const PATROL_SUBAGENT_MODEL = Object.freeze({
   instanceId: "opencode",
   model: "cpa/deepseek-v4.1-flash",
-  options: Object.freeze({ variant: "low" }),
+  options: Object.freeze({ variant: "medium" }),
 });
 
 export const configDir = (env = process.env) => env.BSTACK_CONFIG_DIR || join(homedir(), ".config", "bstack");
