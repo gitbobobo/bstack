@@ -8,7 +8,7 @@
 - `skills/general/`：通用原创技能，可独立安装
 - `skills/services/`：提取自外部服务的专用技能（源头在各服务仓库）
 - `skills/forks/`：分叉技能（注明来源，保持可独立安装）
-- `docs/`：文档，包括[安装与更新](docs/setup.md)、[bstack 设计](docs/bstack-design.md)和两份 Musiver 复盘（[PR 准入](docs/musiver-pr-admission-audit.md)、[派活覆盖](docs/musiver-dispatch-coverage-audit.md)）
+- `docs/`：文档，包括[工作环境审查提示词](docs/prompts.md)、[安装与更新](docs/setup.md)、[bstack 设计](docs/bstack-design.md)和两份 Musiver 复盘（[PR 准入](docs/musiver-pr-admission-audit.md)、[派活覆盖](docs/musiver-dispatch-coverage-audit.md)）
 
 ## 给 Agent 的安装提示词
 
