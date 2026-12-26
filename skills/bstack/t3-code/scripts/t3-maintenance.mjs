@@ -218,7 +218,8 @@ function cleanTree(repo, dir, name, sha) {
     git(dir, "rev-parse", "HEAD") !== sha
   )
     return false;
-  if (git(dir, "status", "--porcelain", "--ignored", "-uall", "--ignore-submodules=none")) return false;
+  // 任一忽略目录即阻止回收，避免逐个枚举大型构建缓存。
+  if (git(dir, "status", "--porcelain", "--ignored=matching", "-unormal", "--ignore-submodules=none")) return false;
   return !git(dir, "ls-files", "-v", "--stage", "-z")
     .split("\0")
     .some((l) => l && !/^H (100644|100755|120000) /.test(l));

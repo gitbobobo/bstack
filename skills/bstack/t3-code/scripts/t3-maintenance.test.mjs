@@ -70,8 +70,9 @@ CREATE TABLE orchestration_v2_projection_runs(thread_id,status);`);
     if (["dirty", "tree", "ignored", "nested"].includes(name)) git("worktree", "add", path(name), branch);
     if (name === "dirty") writeFileSync(join(path(name), "local"), "save");
     if (name === "ignored") {
-      writeFileSync(join(repo, ".git", "info", "exclude"), "secret\n");
-      writeFileSync(join(path(name), "secret"), "save");
+      writeFileSync(join(repo, ".git", "info", "exclude"), "cache/\n");
+      mkdirSync(join(path(name), "cache"));
+      writeFileSync(join(path(name), "cache", "secret"), "save");
     }
     if (name === "remote") git("push", "origin", branch);
     if (name === "unmerged")
@@ -163,7 +164,7 @@ CREATE TABLE orchestration_v2_projection_runs(thread_id,status);`);
   assert.ok(git("branch", "--list", "t3/tree"));
   assert.equal(existsSync(path("tree")), process.platform === "win32");
   assert.ok(existsSync(join(path("dirty"), "local")));
-  assert.ok(existsSync(join(path("ignored"), "secret")));
+  assert.ok(existsSync(join(path("ignored"), "cache", "secret")));
   assert.ok(existsSync(join(path("marker"), ".worktree-placeholder")));
   assert.ok(existsSync(join(home, "state", "maintenance", "latest.json")));
   writeFileSync(join(home, "PAUSE"), "");
