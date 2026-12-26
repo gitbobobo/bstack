@@ -39,11 +39,20 @@ CREATE TABLE orchestration_v2_projection_runs(thread_id,status);`);
   symlinkSync(repo, alias, process.platform === "win32" ? "junction" : "dir");
   db.prepare("INSERT INTO projection_projects VALUES(1,?,NULL,NULL)").run(alias);
   db.prepare("INSERT INTO projection_projects VALUES(2,?,NULL,NULL)").run(repo);
+  mkdirSync(root);
+  const rootAlias = join(home, "worktrees");
+  symlinkSync(root, rootAlias, process.platform === "win32" ? "junction" : "dir");
+  const outside = join(home, "outside");
+  mkdirSync(outside);
+  symlinkSync(outside, join(root, "escaped"), process.platform === "win32" ? "junction" : "dir");
   const path = (n) => join(root, "repo", "t3-" + n);
   for (const name of [
     "merged",
     "active",
     "otherRoot",
+    "nested",
+    "escape",
+    "wrong",
     "open",
     "dirty",
     "tree",
@@ -58,7 +67,7 @@ CREATE TABLE orchestration_v2_projection_runs(thread_id,status);`);
   ]) {
     const branch = "t3/" + name;
     git("branch", branch);
-    if (["dirty", "tree", "ignored"].includes(name)) git("worktree", "add", path(name), branch);
+    if (["dirty", "tree", "ignored", "nested"].includes(name)) git("worktree", "add", path(name), branch);
     if (name === "dirty") writeFileSync(join(path(name), "local"), "save");
     if (name === "ignored") {
       writeFileSync(join(repo, ".git", "info", "exclude"), "secret\n");
@@ -71,13 +80,22 @@ CREATE TABLE orchestration_v2_projection_runs(thread_id,status);`);
     const ts = name === "recent" ? new Date().toISOString() : "2024-01-02T00:00:00.000Z";
     const record = {
       branch,
-      worktreePath: path(name),
+      worktreePath: join(
+        name === "wrong" ? outside : rootAlias,
+        name === "escape" ? "escaped" : "repo",
+        "t3-" + name,
+      ),
       settledOverride: name === "new" ? null : "settled",
       updatedAt: ts,
       settledAt: ts,
       pinnedAt: name === "pinned" ? ts : null,
       pullRequests: name === "open" ? [{ snapshot: { state: "open" } }] : [],
     };
+    if (name === "nested")
+      db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES(?,2,?)").run(
+        "other-active",
+        JSON.stringify({ worktreePath: join(rootAlias, "repo", "t3-" + name, "child"), branch: null }),
+      );
     if (name === "otherRoot")
       db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES(?,2,?)").run(
         "same-repo",
@@ -96,7 +114,7 @@ CREATE TABLE orchestration_v2_projection_runs(thread_id,status);`);
         process.execPath,
         fileURLToPath(new URL("./t3-maintenance.mjs", import.meta.url)),
         "--root",
-        root,
+        flags.includes("--apply") ? rootAlias : root,
         "--json",
         ...flags,
       ),
@@ -136,6 +154,9 @@ CREATE TABLE orchestration_v2_projection_runs(thread_id,status);`);
   assert.equal(rejected.counts.removed, 0);
   assert.equal(rejected.rows[0].reason, "非仓库根");
   assert.equal(preview.rows.find((r) => r.subject === "t3/otherRoot").reason, "线程未终结或仍在使用");
+  assert.equal(preview.rows.find((r) => r.subject === "t3/nested").reason, "线程未终结或仍在使用");
+  for (const name of ["wrong", "escape"])
+    assert.equal(preview.rows.find((r) => r.subject === "t3/" + name).reason, "无对应 T3 工作树记录");
   const result = invoke("--apply", "--repo", alias, "--repo", repo);
   assert.equal(result.counts.removed, preview.counts.candidate);
   assert.equal(git("branch", "--list", "t3/merged"), "");

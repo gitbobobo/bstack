@@ -35,8 +35,8 @@ const cfg = existsSync(settings) ? JSON.parse(readFileSync(settings, "utf8")) : 
 const hours = cfg.graceHours ?? 72;
 if (cfg.version !== 1 || !Number.isSafeInteger(hours) || hours < 24) throw Error("配置版本或 graceHours 错误");
 if (args.apply && existsSync(join(config, "PAUSE"))) throw Error("BStack PAUSE");
-const root = args.root ?? cfg.roots?.[hostname()] ?? join(home, "worktrees");
-if (![root, ...(args.repo ?? [])].every((v) => isAbsolute(v))) throw Error("需要绝对路径");
+const configuredRoot = args.root ?? cfg.roots?.[hostname()] ?? join(home, "worktrees");
+if (![configuredRoot, ...(args.repo ?? [])].every((v) => isAbsolute(v))) throw Error("需要绝对路径");
 const key = (p) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
 // T3 项目路径可能经过 Windows junction 或 POSIX 符号链接。按物理根目录
 // 合并同仓库的线程与占用信息，不把项目子目录向上提升为可维护仓库。
@@ -46,6 +46,29 @@ function repoKey(path) {
   } catch {
     // 历史项目可能已移走，留给下游过滤，不影响其他仓库。
     return key(path);
+  }
+}
+// 只解析管理根，分组和叶目录仍按原名校验。历史叶目录已回收时也能匹配。
+const root = repoKey(configuredRoot);
+function treeKey(path, aliases = new Map()) {
+  if (!path || !isAbsolute(path)) return path;
+  const raw = key(path);
+  if (raw.startsWith(root + sep)) return raw;
+  const parts = raw.split(sep);
+  for (let i = 2; i < parts.length; i++) {
+    if (!/^t3-[\w-]+$/.test(parts[i])) continue;
+    const base = parts.slice(0, i - 1).join(sep);
+    if (!base || !isAbsolute(base)) continue;
+    if (!aliases.has(base)) aliases.set(base, repoKey(base));
+    if (aliases.get(base) === root) return join(root, ...parts.slice(i - 1));
+  }
+  return raw;
+}
+function linkOrUnknown(path) {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch (error) {
+    return error.code !== "ENOENT";
   }
 }
 const cutoff = Date.now() - hours * 3600000;
@@ -59,10 +82,17 @@ const select = db.prepare(`SELECT t.payload_json,p.workspace_root,
   JOIN projection_projects p ON p.project_id=t.project_id
   WHERE p.deleted_at IS NULL AND p.archived_at IS NULL`);
 function snapshot() {
-  const roots = new Map();
+  const roots = new Map(),
+    aliases = new Map();
   return select.all().map((r) => {
     if (!roots.has(r.workspace_root)) roots.set(r.workspace_root, repoKey(r.workspace_root));
-    return { ...JSON.parse(r.payload_json), repo: roots.get(r.workspace_root), active: r.active };
+    const t = JSON.parse(r.payload_json);
+    return {
+      ...t,
+      worktreePath: treeKey(t.worktreePath, aliases),
+      repo: roots.get(r.workspace_root),
+      active: r.active,
+    };
   });
 }
 const owners = snapshot();
@@ -98,7 +128,10 @@ function git(repo, ...argv) {
 function occupiedPaths() {
   try {
     const script = fileURLToPath(new URL("./t3-worktree-gc.mjs", import.meta.url));
-    return JSON.parse(execFileSync(process.execPath, [script, "--occupants"], procOptions)).map(key);
+    const aliases = new Map();
+    return JSON.parse(execFileSync(process.execPath, [script, "--occupants"], procOptions)).map((p) =>
+      treeKey(p, aliases),
+    );
   } catch {
     return null;
   }
@@ -121,9 +154,16 @@ function reason(threads, repo, name, path) {
   if (
     !own.some((t) => {
       if (!t.worktreePath || !isAbsolute(t.worktreePath)) return false;
-      if (path) return key(t.worktreePath) === key(path);
       const parts = relative(root, t.worktreePath).split(sep);
-      return parts.length === 2 && parts[0] !== ".." && /^t3-[\w-]+$/.test(parts[1]);
+      return (
+        key(t.worktreePath).startsWith(root + sep) &&
+        (!path || key(t.worktreePath) === key(path)) &&
+        parts.length === 2 &&
+        ![".", "..", ""].includes(parts[0]) &&
+        /^t3-[\w-]+$/.test(parts[1]) &&
+        !linkOrUnknown(join(root, parts[0])) &&
+        !linkOrUnknown(t.worktreePath)
+      );
     })
   )
     return "无对应 T3 工作树记录";
@@ -226,7 +266,8 @@ function scan(repo) {
     return;
   }
   for (const line of list.split("\n")) {
-    const [name, sha, dir, sym] = line.split("\0");
+    const [name, sha, rawDir, sym] = line.split("\0");
+    const dir = treeKey(rawDir);
     const ref = "refs/heads/" + name;
     const record = (action, message) => note(repo, name, action, message, dir ? "worktree" : "branch");
     const skip = (why) => record("keep", why);
@@ -288,7 +329,7 @@ function scan(repo) {
         continue;
       }
       if (dir) {
-        if (worktreeBlock(dir, occupiedPaths()) || !cleanTree(repo, dir, name, sha)) {
+        if (treeKey(rawDir) !== dir || worktreeBlock(dir, occupiedPaths()) || !cleanTree(repo, dir, name, sha)) {
           skip("复查工作树未通过");
           continue;
         }
