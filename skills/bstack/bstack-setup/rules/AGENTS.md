@@ -2,6 +2,8 @@
 
 始终用中文回复。
 
+临时资料放在仓库外，收尾清理本任务创建的临时资源。只读任务优先复用已有环境，隔离工作区要记录归属。保留活跃线程绑定目录，历史工作区交给维护任务。
+
 ## Windows Shell
 首次执行命令前先确认 shell（`cmd.exe` / Git Bash / `powershell.exe`）。
 - **cmd**：用 `&&`/`&`（非 `;`）；仅用 `dir/type/findstr/rg`（无 POSIX 命令/heredoc/PS cmdlet）；`more +N` 不足 N 行无输出，不作跳行用；含 `& | > ()` 参数双引号包裹或写文件。

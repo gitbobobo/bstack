@@ -26,7 +26,7 @@
 
 ### t3-code
 
-本机 T3 Code 运行状态的内部参考，含会话查询、子线程取证、监听唤醒、收尾窗口与孤儿工作树回收。[SKILL.md](skills/bstack/t3-code/SKILL.md)
+本机 T3 Code 运行状态的内部参考，含会话查询、子线程取证、监听唤醒、收尾窗口、孤儿工作树回收与每日工作树及分支维护。[SKILL.md](skills/bstack/t3-code/SKILL.md)
 
 ### t3-orchestrator
 

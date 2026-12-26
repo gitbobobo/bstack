@@ -17,6 +17,7 @@ description: T3 Code 多 harness 编排。复杂实现或处理 issue 时使用�
 3. 换路 `--exclude <provider/model>`；pi 多模型不通 `--exclude-provider pi`；第二审查者 `--exclude-model <上个模型>`（不计换路）。`WARN 降级模式`/过期重落 `$C`；exit 1 停并列错误。
 
 ## 派活
+- 只读调研和审查优先共享已有检出，审 PR 用固定 SHA 读取 Git 对象。要改代码、编译或隔离验证时才另建工作树，记录线程、仓库、路径和分支。收尾保留活跃绑定目录，终结后由维护任务复核。
 - `delegate_task`：`target`=PICK JSON；`role`：`implementation/research/test`→`impl`，`review/design`→`advisor`；`mode:"async"`（唤醒见 `t3-code`「监听与唤醒」；追修/复审新建）；`interactionMode` 继承（`plan` 只出方案）；`runtimeMode:"full-access"` 显式传（防 `auto-accept-edits` 卡 shell，不高于本线程；只读靠「范围」）。记 `taskId`/`childThreadId`/`clientRequestId`（每轮不同，重试沿用，换路加序号）。
 - 跑命令调研/实现/审查走 `delegate_task`（自带子代理仅无命令只读）；顾问意见裁决后转述。同树并行读 [parallel.md](references/parallel.md)；重验证/辅助树/接力定时读 [heavy.md](references/heavy.md)。共享生成物/词表（l10n/接口/绑定）先查证入背景，缺作前置。仅用户明求新线程用 `create_threads`/`t3_thread_launch`。
 - 提示词 7 段：`背景`（动机/已定与否决方案）｜`任务`｜`范围`（绝对路径；`bash` 或 `cmd.exe` 明写「`&&`、仅 `dir/type/findstr/rg`、复杂脚本写临时文件」；可改/勿碰）｜`约束`（规范/技能如 `$git-prefs`、禁提交/开 PR/回滚、工具被拒即停不绕过）｜`验证`（最终负责人/最小检查禁扩全仓）｜`验收标准`｜`回报`（改动、命令/目录/源码状态/退出码/日志、未完/失败/运行中进程及归属）。

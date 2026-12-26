@@ -195,6 +195,7 @@ let verifyBudgetMs = 10000;
 let syncDelete = false;
 const targetPaths = [];
 for (let i = 0; i < args.length; i++) {
+  if (args.length === 1 && args[i] === "--occupants") continue;
   if (args[i] === "--apply") apply = true;
   else if (args[i] === "--purge-build") purgeBuild = true;
   else if (args[i] === "--measure-size") measureSize = true;
@@ -1814,6 +1815,15 @@ function spawnTrashReaper() {
     });
     child.unref();
   } catch {}
+}
+
+// 定期维护只复用占用探测。交付、归属和删除策略由维护入口单独收紧。
+if (args.length === 1 && args[0] === "--occupants") {
+  const entries = await computeOccupants();
+  console.log(JSON.stringify(entries && [...new Set(entries.flatMap(e => [e.raw, e.real]))]));
+  process.exitCode = entries ? 0 : 1;
+  await new Promise(resolve => process.stdout.write("", resolve));
+  process.exit(process.exitCode ?? 0);
 }
 
 // ---------- 主流程 ----------

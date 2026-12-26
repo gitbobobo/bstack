@@ -35,6 +35,9 @@ SELECT json_extract(payload_json,'$.input'),json_extract(payload_json,'$.exitCod
 ## 收尾窗口
 反复整合、收到让路消息，或启动重任务/合并前读 [收尾窗口](references/finish-window.md)（状态由 `scripts/finish-window.mjs` 管理）。
 
+## 定期维护
+每日维护用 `node scripts/t3-maintenance.mjs --json`（默认预演），定时任务仅在明确授权执行时加 `--apply`。参数、报告、边界见[初始化](references/setup.md)。不要用磁盘应急回收替代日常维护。
+
 ## 工作树回收（t3-worktree-gc）
 绑定工作树（`~/.t3/worktrees/<项目分组>/<名>`，`T3CODE_HOME` 可改）不自动清，T3 无解绑回 root 接口（`t3_worktree_handoff` 仅转新树）。删绑定中目录本身会令线程终端永久失效，故本脚本只删「其他已终结线程」的树（不碰 self 或绑定中树）；当前绑定线程收尾回收则按 `$git-prefs` 运行 `empty-worktree.mjs` 清空内容保留目录壳（不删目录本身，终端仍可用，目录壳待终结后由 GC 清理）。junction/符号链接先核实（Win `dir /al` / `fsutil reparsepoint query`，POSIX `readlink/stat`）。日常仅定向清本任务临时树，磁盘告急或维护才全盘扫。
 
