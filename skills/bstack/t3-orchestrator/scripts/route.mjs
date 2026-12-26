@@ -68,6 +68,10 @@ function loadProviders(capsFile) {
     const caps = JSON.parse(readFileSync(capsFile, "utf8"));
     for (const p of Array.isArray(caps) ? caps : (caps.providers ?? [])) {
       const optionSpecs = new Map((p.models ?? []).map((m) => [m.id, optionSpec(m.options)]));
+      if (p.providerInstanceId === "opencode" && p.canRunChildTask && p.omittedModels > 0 &&
+          ![...optionSpecs.keys()].some((id) => id.startsWith("cpa/"))) {
+        warnings.push('OpenCode 2 目录已截断：用 orchestrator_capabilities({search:"cpa/"}) 补齐同环境的 models 后再选');
+      }
       providers.set(p.providerInstanceId, {
         runnable: p.canRunChildTask === true,
         reason: p.canRunChildTask ? undefined : (p.constraints ?? []).join("; ") || "canRunChildTask=false",

@@ -11,7 +11,7 @@ description: T3 Code 多 harness 编排。复杂实现或处理 issue 时使用�
 - **仅三种问用户**：必改用户可见行为/文案/语义且无文档依据（可选改记独立建议）；不可逆越权动作（合 PR/删数据）；换路达上限。
 
 ## 选模型与开工
-1. `orchestrator_capabilities` 解包落 `C=/tmp/t3-caps.json`（缺工具用 `t3-code` `acp-mcp-call`）；定实现、独立审查与唯一最终验证负责人（默认自己；交接先停旧检查）。
+1. `orchestrator_capabilities` 解包落 `C=/tmp/t3-caps.json`。默认目录会截断，若 opencode 的 `omittedModels>0`，再按同一环境以 `search:"cpa/"` 补查，把返回的 opencode 模型按 id 合并至原实例的 models，保留原有实例及可用状态。点名模型仍缺时按完整 ID 补查。缺工具用 `t3-code` `acp-mcp-call`；定实现、独立审查与唯一最终验证负责人（默认自己；交接先停旧检查）。
 2. 两池固定思考强度（清单见 `route.mjs table` / `scripts/route-data.mjs`），`target` 一律取 `R=<技能目录>/scripts/route.mjs`：
    `node $R impl|advisor --caps-file $C`（`impl` 非顾问，`advisor` 审查/咨询、不足递补）；点名 `named <模型> [--provider <id>]`（清单外先 `check --provider <id> --model <id> --options '<json>' --user-named`）。`PICK` JSON 作 `target`，`NEXT`/`SKIPPED` 查换路。
 3. 换路 `--exclude <provider/model>`；opencode 多模型不通 `--exclude-provider opencode`；第二审查者 `--exclude-model <上个模型>`（不计换路）。`WARN 降级模式`/过期重落 `$C`；exit 1 停并列错误。

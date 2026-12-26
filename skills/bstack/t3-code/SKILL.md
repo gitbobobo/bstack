@@ -18,7 +18,7 @@ SELECT json_extract(payload_json,'$.input'),json_extract(payload_json,'$.exitCod
 
 ## 编排工具面
 选型与派活见 `$t3-orchestrator`「派活」。机制事实：
-- `orchestrator_capabilities` 返回实时 provider/模型全集；`delegate_task` 入参 `task,target:{providerInstanceId,model},mode,clientRequestId`，返回 `taskId`（`task_status/task_cancel`）与 `childThreadId`（`t3_thread_read`）。
+- `orchestrator_capabilities` 返回实时 provider 与部分模型，OpenCode 2 的 CPA 模型用 `search:"cpa/"` 补查；`delegate_task` 入参 `task,target:{providerInstanceId,model},mode,clientRequestId`，返回 `taskId`（`task_status/task_cancel`）与 `childThreadId`（`t3_thread_read`）。
 - 线程-工作区绑定仅在 `t3_thread_launch` 的 `workspaceStrategy`（`worktree/existing_worktree/root`）设；`git worktree add` 不改绑定。
 - ACP 兜底（缺 MCP 且有 `T3_ACP_MCP_NODE`）：`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool> '<json>'`。
 - `schedule_task.schedule` 传对象（`{"type":"interval","everyMs":N}` / `{"type":"fixed_time","timeOfDay":"HH:MM","weekdays":[...]}`），非字符串。
