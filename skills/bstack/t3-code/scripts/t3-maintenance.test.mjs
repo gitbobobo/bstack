@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,11 +35,15 @@ test("非默认根、独立分支、工作树、脏树、PR、并发 run 与未�
   db.exec(`CREATE TABLE projection_projects(project_id,workspace_root,archived_at,deleted_at);
 CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,payload_json);
 CREATE TABLE orchestration_v2_projection_runs(thread_id,status);`);
-  db.prepare("INSERT INTO projection_projects VALUES(1,?,NULL,NULL)").run(repo);
+  const alias = join(home, "project-link");
+  symlinkSync(repo, alias, process.platform === "win32" ? "junction" : "dir");
+  db.prepare("INSERT INTO projection_projects VALUES(1,?,NULL,NULL)").run(alias);
+  db.prepare("INSERT INTO projection_projects VALUES(2,?,NULL,NULL)").run(repo);
   const path = (n) => join(root, "repo", "t3-" + n);
   for (const name of [
     "merged",
     "active",
+    "otherRoot",
     "open",
     "dirty",
     "tree",
@@ -74,6 +78,11 @@ CREATE TABLE orchestration_v2_projection_runs(thread_id,status);`);
       pinnedAt: name === "pinned" ? ts : null,
       pullRequests: name === "open" ? [{ snapshot: { state: "open" } }] : [],
     };
+    if (name === "otherRoot")
+      db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES(?,2,?)").run(
+        "same-repo",
+        JSON.stringify({ branch, settledOverride: null }),
+      );
     if (name === "active")
       db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES(?,'running')").run(name);
     db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES(?,1,?)").run(name, JSON.stringify(record));
@@ -121,7 +130,13 @@ CREATE TABLE orchestration_v2_projection_runs(thread_id,status);`);
     process.platform === "win32" ? ["t3/marker", "t3/merged"] : ["t3/marker", "t3/merged", "t3/tree"],
   );
   assert.ok(git("branch", "--list", "t3/merged"));
-  const result = invoke("--apply");
+  const subdir = join(alias, "inner");
+  mkdirSync(subdir);
+  const rejected = invoke("--repo", subdir, "--apply");
+  assert.equal(rejected.counts.removed, 0);
+  assert.equal(rejected.rows[0].reason, "非仓库根");
+  assert.equal(preview.rows.find((r) => r.subject === "t3/otherRoot").reason, "线程未终结或仍在使用");
+  const result = invoke("--apply", "--repo", alias, "--repo", repo);
   assert.equal(result.counts.removed, preview.counts.candidate);
   assert.equal(git("branch", "--list", "t3/merged"), "");
   assert.ok(git("branch", "--list", "t3/tree"));

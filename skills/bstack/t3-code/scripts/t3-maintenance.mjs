@@ -38,6 +38,16 @@ if (args.apply && existsSync(join(config, "PAUSE"))) throw Error("BStack PAUSE")
 const root = args.root ?? cfg.roots?.[hostname()] ?? join(home, "worktrees");
 if (![root, ...(args.repo ?? [])].every((v) => isAbsolute(v))) throw Error("需要绝对路径");
 const key = (p) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+// T3 项目路径可能经过 Windows junction 或 POSIX 符号链接。按物理根目录
+// 合并同仓库的线程与占用信息，不把项目子目录向上提升为可维护仓库。
+function repoKey(path) {
+  try {
+    return key(realpathSync.native(path));
+  } catch {
+    // 历史项目可能已移走，留给下游过滤，不影响其他仓库。
+    return key(path);
+  }
+}
 const cutoff = Date.now() - hours * 3600000;
 const rows = [];
 const note = (repo, subject, action, reason, type = "repo") => rows.push({ repo, type, subject, action, reason });
@@ -49,9 +59,11 @@ const select = db.prepare(`SELECT t.payload_json,p.workspace_root,
   JOIN projection_projects p ON p.project_id=t.project_id
   WHERE p.deleted_at IS NULL AND p.archived_at IS NULL`);
 function snapshot() {
-  return select
-    .all()
-    .map((r) => ({ ...JSON.parse(r.payload_json), repo: key(r.workspace_root), active: r.active }));
+  const roots = new Map();
+  return select.all().map((r) => {
+    if (!roots.has(r.workspace_root)) roots.set(r.workspace_root, repoKey(r.workspace_root));
+    return { ...JSON.parse(r.payload_json), repo: roots.get(r.workspace_root), active: r.active };
+  });
 }
 const owners = snapshot();
 const reload = db.prepare("PRAGMA data_version");
@@ -61,7 +73,7 @@ function latest() {
   if (cache?.version !== version) cache = { version, threads: snapshot() };
   return cache.threads;
 }
-const allowed = args.repo?.map(key);
+const allowed = args.repo?.map(repoKey);
 const repos = new Set(
   allowed ?? owners.filter((t) => t.worktreePath && existsSync(join(t.repo, ".git"))).map((t) => t.repo),
 );
@@ -172,7 +184,7 @@ function cleanTree(repo, dir, name, sha) {
     .some((l) => l && !/^H (100644|100755|120000) /.test(l));
 }
 function scan(repo) {
-  if (key(git(repo, "rev-parse", "--show-toplevel")) !== repo) {
+  if (key(realpathSync.native(git(repo, "rev-parse", "--show-toplevel"))) !== repo) {
     note(repo, repo, "keep", "非仓库根");
     return;
   }
