@@ -203,7 +203,7 @@ test("计划校验", () => {
 });
 
 test("本轮模型覆盖：保留完整档位选项与运行模式，不改配置；缺省仍用配置", () => {
-  const cfg = { repos: [{ repo: MUS }], runtimeMode: "full-access", model: { instanceId: "pi", model: "cliproxyapi/glm-5.3-flash", options: { thinking: "medium" } } };
+  const cfg = { repos: [{ repo: MUS }], runtimeMode: "full-access", model: { instanceId: "opencode", model: "cpa/glm-5.3-flash", options: { variant: "medium" } } };
   const before = structuredClone(cfg);
   const modelSelection = { instanceId: "acpRegistry_devin", model: "swe-2-high", options: { thought_level: "medium" } };
   const plan = { launches: [{ repo: MUS, ids: ["a"], environmentId: "e", projectId: "p", title: "t", reason: "r" }], modelSelection };

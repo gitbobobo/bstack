@@ -24,7 +24,7 @@ SELECT json_extract(payload_json,'$.input'),json_extract(payload_json,'$.exitCod
 - `schedule_task.schedule` 传对象（`{"type":"interval","everyMs":N}` / `{"type":"fixed_time","timeOfDay":"HH:MM","weekdays":[...]}`），非字符串。
 
 ## 监听与唤醒
-等外部结果登记监听即结束本轮，事件到达唤醒续跑：PR 用 `watch_pull_request`，子任务用 `delegate_task` async；延迟加载 MCP（如 pi）先 `tool_search`，否则 ACP 兜底。
+等外部结果登记监听即结束本轮，事件到达唤醒续跑：PR 用 `watch_pull_request`，子任务用 `delegate_task` async；延迟加载 MCP 时先 `tool_search`，否则 ACP 兜底。
 `watch_pull_request` **不会**在「自己 GitHub 账号评论」上唤醒（云端审查者各自身份正常唤醒；仅借用户 token 发言者漏唤醒 → 挂 `schedule_task` `{"type":"interval","everyMs":1800000}` 兜底，到点按 `$pr-review-loop`「审查意见按身份归属」重读，到齐或放弃后删）。
 
 ## 子线程取证

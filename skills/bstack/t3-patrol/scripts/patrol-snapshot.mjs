@@ -5,7 +5,7 @@
 // 用法：node patrol-snapshot.mjs [--self <本线程 id>] [--tail 4] [--chars 600] [--capacity-only] [--full]
 // 巡检每轮经 patrol-round.mjs start 调用它；--capacity-only 只输出各环境的容量、项目与未 settle 顶层线程标题（派活用），
 // 跳过候选详情与 PR 实况。--full 强制全量分诊（所有候选按「有事」输出）。
-// 依赖 T3 向 harness 进程注入的 MCP 会话（ACP 类与 pi 有，Codex 没有；缺席时退出码 2，改用 MCP 工具手工取证）。
+// 依赖 T3 向 harness 进程注入的 MCP 会话（以实际注入为准；缺席时退出码 2，改用 MCP 工具手工取证）。
 
 import { existsSync, realpathSync, statfsSync } from "node:fs";
 import { homedir } from "node:os";

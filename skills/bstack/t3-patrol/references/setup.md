@@ -5,14 +5,14 @@ version: 1
 
 # t3-patrol 初始化
 
-bstack-setup 调用，写 `environments.json`、`t3-patrol.json` 并配定时任务（默认见 [config.defaults.json](config.defaults.json)）。前提：常驻巡检线程（`schedule_task` 绑当前线程）、宿主常开、可达全环境、跑 ACP 类 harness 或 pi（Codex 无 T3 MCP 不可用）。
+bstack-setup 调用，写 `environments.json`、`t3-patrol.json` 并配定时任务（默认见 [config.defaults.json](config.defaults.json)）。前提：常驻巡检线程（`schedule_task` 绑当前线程）、宿主常开、可达全环境、优先 OpenCode 2，先验证 Shell 能否访问 T3 MCP。
 
 ## 1. 认设备写 `environments.json`
 `t3_environment_links` + [设备对照](snapshot.md#设备对照) 辨设备 → 拟别名（pc/mac-mini/linux/mbp）确认 → 合并写 `{version:1,environments:{<alias>:{environmentId,device,os}}}`（留旧项，os 取 windows/macos/linux；不可达问留，不存在确认删）。
 
 ## 2. 验快照通道
 `node <t3-patrol>/scripts/patrol-snapshot.mjs --self <threadId> > /tmp/t3-patrol-snapshot.json`
-exit 0 且 `environmentsFile` 无 unlisted/missing/errors（exit 2 换 ACP/pi）。配完池重跑核 `capacity.device`/`config.warnings` 空/`freeByRepo`。
+exit 0 且 `environmentsFile` 无 unlisted/missing/errors（exit 2 参见巡检降级流程）。配完池重跑核 `capacity.device`/`config.warnings` 空/`freeByRepo`。
 
 ## 3. 询问偏好
 按默认分组问（答「默认」跳）：

@@ -17,7 +17,7 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
   writeFileSync(join(dir, "t3-patrol.json"), JSON.stringify({ capacity: { pools: { heavy: 5, general: 2 }, projects: [{ repo: REPO, pool: "heavy" }], minFreeDiskGB: 0 } }));
   writeFileSync(join(dir, "environments.json"), JSON.stringify({ environments: { mini: { environmentId: "mini", device: "mini", os: "macos" } } }));
   const now = new Date().toISOString();
-  const thread = (id, title, status, extra = {}) => ({ threadId: id, title, status, projectId: "p", itemCount: 2, providerInstanceId: "pi", model: "fixture", pullRequests: [], ...extra });
+  const thread = (id, title, status, extra = {}) => ({ threadId: id, title, status, projectId: "p", itemCount: 2, providerInstanceId: "opencode", model: "fixture", pullRequests: [], ...extra });
   const top = [
     ...["running", "starting", "waiting", "failed", "completed"].map((s, i) => thread(`impl${i}`, `INT-${i} 实现`, s)),
     thread("review0", "代码审查 · PR #208", "running"),

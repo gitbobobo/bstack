@@ -38,7 +38,7 @@ test("覆盖模型字段、新增模型并替换两类池", () => {
     version: 2,
     models: {
       "glm-5.3-flash": { effort: "medium" },
-      mine: { label: "Mine", effort: "high", entries: [{ provider: "pi", id: "x/mine" }] },
+      mine: { label: "Mine", effort: "high", entries: [{ provider: "opencode", id: "x/mine" }] },
     },
     implementers: ["mine", "swe-2"],
     advisors: ["gpt-6.3-astra", "opus-5.5"],

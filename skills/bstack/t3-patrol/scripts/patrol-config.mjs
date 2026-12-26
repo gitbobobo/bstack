@@ -19,16 +19,16 @@ export const ENVIRONMENTS_FILE = "environments.json";
 const OS = ["windows", "macos", "linux"];
 
 export const PATROL_MODEL = Object.freeze({
-  instanceId: "pi",
-  model: "cliproxyapi/deepseek-v4.1-flash",
-  options: Object.freeze({ thinking: "medium" }),
+  instanceId: "opencode",
+  model: "cpa/deepseek-v4.1-flash",
+  options: Object.freeze({ variant: "medium" }),
 });
 
 // 研判与补货子代理用低思考档位，避免高轮次推理膨胀；实现线程与故障恢复仍用 PATROL_MODEL。
 export const PATROL_SUBAGENT_MODEL = Object.freeze({
-  instanceId: "pi",
-  model: "cliproxyapi/deepseek-v4.1-flash",
-  options: Object.freeze({ thinking: "low" }),
+  instanceId: "opencode",
+  model: "cpa/deepseek-v4.1-flash",
+  options: Object.freeze({ variant: "low" }),
 });
 
 export const configDir = (env = process.env) => env.BSTACK_CONFIG_DIR || join(homedir(), ".config", "bstack");

@@ -59,8 +59,8 @@ test("设备单项核验：已有证据、待补读或已经发过就阻断，�
   assert.equal(deviceRequestBlock(ev), null);
 });
 
-const modelSelection = { instanceId: "pi", model: "cliproxyapi/deepseek-v4.1-flash", options: { thinking: "medium" } };
-const subagentModelSelection = { instanceId: "pi", model: "cliproxyapi/deepseek-v4.1-flash", options: { thinking: "low" } };
+const modelSelection = { instanceId: "opencode", model: "cpa/deepseek-v4.1-flash", options: { variant: "medium" } };
+const subagentModelSelection = { instanceId: "opencode", model: "cpa/deepseek-v4.1-flash", options: { variant: "low" } };
 const cand = (id, triage, extra = {}) => ({ id, link: `<${id}>`, title: `T${id}`, triage, triageReasons: [], ...extra });
 const snap = (extra = {}) => ({
   generatedAt: "2026-11-02T00:00:00Z", lastRound: null, triage: { full: false, since: "x" },
@@ -142,7 +142,7 @@ test("报告骨架：按环境列研判与回读、静默合一行、派活结�
   assert.match(md, /空位 pc\/heavy 余 1/);
   assert.match(md, /### 需要你决定\n- <4>：选 A 或 B/);
   assert.match(md, /### 阻塞\n- <5>：quota/);
-  assert.match(md, /派活模型：cliproxyapi\/deepseek-v4\.1-flash（medium）/);
+  assert.match(md, /派活模型：cpa\/deepseek-v4\.1-flash（medium）/);
   // 被分诊压住的待交接 needsUser 从最新台账呈报（不从已过期的开局快照补报），且不与 decisions 重复。
   const mdWithHandoffAsk = reportOf(snap({
     pendingHandoffs: [

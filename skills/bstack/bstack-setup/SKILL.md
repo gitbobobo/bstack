@@ -33,6 +33,6 @@ disable-model-invocation: true
    - `<文件>.bak-<时间戳>` 提醒核对合并；旧 `setup-env` 链接直接改指不备份（迁移后跑 `npx skills remove setup-env -g -y`，`--copy` 内容一致免处理）。
    - `cargo-nextest` 报 PATH 不可见 → 在代理实际启动环境补 PATH，新代理跑 `cargo nextest --version` 验证。
    - 已装 `sccache` 自动写 `$CARGO_HOME/config.toml` 的 `[build] rustc-wrapper`（已有 wrapper 或设 `RUSTC_WRAPPER` 不覆盖，改前备份）。
-   - Win 上 pi 仅查 C 盘 `Program Files` Git Bash，否则落 WSL `System32\bash.exe`；报 `pi:shell` 往 `<agent-dir>/settings.json` 写 `"shellPath"` 后重跑体检。
+   - OpenCode 2 用 `opencode --version` 核对 2.x；T3 中的实例 ID 是 `opencode`。
 
 **边界**：全局规则仅保加载，`delegate_task` 硬约束仍原文写 prompt；仓规放各仓 `AGENTS.md`，通用约定只改 `rules/AGENTS.md`（`--copy` 机器重跑）；不装 CLI 不改项目，装技能走 `docs/setup.md` 的 `npx skills`。

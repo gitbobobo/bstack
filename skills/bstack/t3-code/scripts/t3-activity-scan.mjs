@@ -3,7 +3,7 @@
 // 从工具调用提取技能使用，从对话消息提取 `$技能名` 提及和用户消息，供复盘使用。
 //
 // 用法：node t3-activity-scan.mjs [--hours 24] [--self <T3 threadId>] [--concurrency 6] > scan.json
-// 依赖 T3 向 harness 进程注入的 MCP 会话（ACP 类与 pi 有，Codex 没有；缺席时退出码 2）。
+// 依赖 T3 向 harness 进程注入的 MCP 会话（以实际注入为准；缺席时退出码 2）。
 //
 // 「活跃」按最近一次 run 的时间或创建时间判断，不看 t3_thread_list 的 updatedAt：
 // 同步会批量刷新 updatedAt，用它筛会把几百个老线程误算进窗口。
@@ -21,7 +21,7 @@ const HOURS = Number(opt("hours", 24));
 const SELF = opt("self", null);
 const CONC = Number(opt("concurrency", 6));
 // T3 把 MCP 会话注入 harness 进程环境：ACP 类（droid、devin）给 T3_ACP_MCP_*（authorization 已带 Bearer 前缀），
-// pi 给 T3_MCP_URL / T3_MCP_BEARER_TOKEN（裸 token）。Codex 的会话只写进自身 MCP 配置，shell 里拿不到，缺席时退出码 2。
+// 也支持 T3_MCP_URL / T3_MCP_BEARER_TOKEN（裸 token）。Codex 的会话只写进自身 MCP 配置，shell 里拿不到，缺席时退出码 2。
 const ACP = !!(process.env.T3_ACP_MCP_ENDPOINT && process.env.T3_ACP_MCP_AUTHORIZATION);
 const URL_ = ACP ? process.env.T3_ACP_MCP_ENDPOINT : process.env.T3_MCP_URL;
 const AUTH = ACP ? process.env.T3_ACP_MCP_AUTHORIZATION : process.env.T3_MCP_BEARER_TOKEN && `Bearer ${process.env.T3_MCP_BEARER_TOKEN}`;

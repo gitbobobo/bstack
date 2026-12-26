@@ -1,7 +1,7 @@
 # 子代理失败处理
 
 按 `delegate_task` 失败 `summary` 首段 provider 原文归类：
-- **过载/限流/额度**（at capacity/server_is_overloaded/503/stream disconnected/Reconnecting... 5/5/runtime stream failed/Aborted/429/usage limit/quota/credits）→ 确认旧尝试退出后换路；pi 多模型不通加 `--exclude-provider pi`。
+- **过载/限流/额度**（at capacity/server_is_overloaded/503/stream disconnected/Reconnecting... 5/5/runtime stream failed/Aborted/429/usage limit/quota/credits）→ 确认旧尝试退出后换路；opencode 多模型不通加 `--exclude-provider opencode`。
 - **参数兼容**（Unknown/unsupported/rejected option/Invalid value ... option/invalid_request）→ 走下节，不计额度/模型故障。
 - **配置/环境**（provider/model_unavailable/Invalid value ... model/is not enabled/auth/Provider session failed to open/does not exist；1min 无工具即败）→ 重落 caps 换入口。
 - **权限被拒**（Permission denied for this tool/running in the background）→ cancel 后 `runtimeMode:"full-access"` 重派，不请用户授权。

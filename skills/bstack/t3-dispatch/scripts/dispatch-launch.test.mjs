@@ -59,7 +59,7 @@ console.log(JSON.stringify({code:0,data:issue}));`);
         thread: { threadId: "historical", title: "INT-200 仅讨论共识", settled: historicalSettled, archived: false, link: "<historical>" },
       };
       else if (name === "t3_thread_read") data = {
-        thread: { threadId: "launched", title: "INT-200 race验收", status: "running", worktreePath: "/fixture/fast_ship", providerInstanceId: "pi", model: "test", itemCount: 2 },
+        thread: { threadId: "launched", title: "INT-200 race验收", status: "running", worktreePath: "/fixture/fast_ship", providerInstanceId: "opencode", model: "test", itemCount: 2 },
         recentRuns: [{ runId: "run", status: "running" }],
         items: [{ type: "user_message", text: "验收三次", position: 0 }], hasMore: false,
       };

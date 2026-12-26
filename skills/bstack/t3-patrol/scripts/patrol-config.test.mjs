@@ -52,7 +52,7 @@ test("未知键与类型不符报警告，不生效", () => {
 });
 
 test("旧模型阶梯配置不再生效", () => {
-  withConfig({ modelLadder: [{ instanceId: "pi", model: "old-model" }] }, (env) => {
+  withConfig({ modelLadder: [{ instanceId: "opencode", model: "old-model" }] }, (env) => {
     const r = loadConfig({ env });
     assert.equal(r.config.modelLadder, undefined);
     assert.match(r.warnings[0], /^modelLadder：未知配置项/);

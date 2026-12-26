@@ -70,7 +70,7 @@ test("修订先排队时 waitFor 让首版先行；接手销账后仍须匹配�
 test("巡检出队固定用 DeepSeek medium，独立出队保留派活配置", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "dispatch-model-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const model = { instanceId: "pi", model: "test-model" };
+  const model = { instanceId: "opencode", model: "test-model" };
   writeFileSync(join(dir, "t3-dispatch.json"), JSON.stringify({ mode: "auto", model, repos: [{ repo: MUS, source: "fast-ship" }] }));
   const capacity = join(dir, "capacity.json");
   writeFileSync(capacity, JSON.stringify({ environments: [] }));
@@ -82,7 +82,7 @@ test("巡检出队固定用 DeepSeek medium，独立出队保留派活配置", (
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout).modelSelection;
   };
-  assert.deepEqual(run("--patrol"), { instanceId: "pi", model: "cliproxyapi/deepseek-v4.1-flash", options: { thinking: "medium" } });
+  assert.deepEqual(run("--patrol"), { instanceId: "opencode", model: "cpa/deepseek-v4.1-flash", options: { variant: "medium" } });
   assert.equal(run("--user").model, model.model);
 });
 
@@ -115,7 +115,7 @@ test("待交接建线默认补编排入口，保留已有首行命令和接力�
   const other = "/skill:pr-finish\r\n" + swift.replaceAll("\n", "\r\n");
   const reminder = "请先加载并按 `t3-orchestrator` 技能执行；小任务直接做。";
   const withReminder = "/skill:pr-finish\r\n\r\n" + reminder + "\r\n\r\n" + swift.replaceAll("\n", "\r\n");
-  const model = { instanceId: "pi", model: "example" };
+  const model = { instanceId: "opencode", model: "example" };
   for (const [message, verificationOnly, expected] of [
     [android, undefined, `/t3-orchestrator\n\n${android}`],
     [swift, undefined, `/t3-orchestrator\n\n${swift}`],

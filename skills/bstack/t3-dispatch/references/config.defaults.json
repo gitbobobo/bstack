@@ -2,10 +2,10 @@
   "version": 1,
   "mode": "dry-run",
   "model": {
-    "instanceId": "pi",
-    "model": "cliproxyapi/glm-5.3-flash",
+    "instanceId": "opencode",
+    "model": "cpa/glm-5.3-flash",
     "options": {
-      "thinking": "medium"
+      "variant": "medium"
     }
   },
   "runtimeMode": "full-access",

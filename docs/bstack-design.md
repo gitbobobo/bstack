@@ -106,7 +106,7 @@ GitHub 与 Forgejo 合为一个托管平台适配器，底层分别走 `gh` 与 
 
 ## 快照通道
 
-T3 向 ACP 类 harness（droid、devin 等）的进程环境注入 `T3_ACP_MCP_ENDPOINT` 与 `T3_ACP_MCP_AUTHORIZATION`，向 pi 注入 `T3_MCP_URL` 与 `T3_MCP_BEARER_TOKEN`（裸 token，2026-11-08 实测 pi 的 shell 里可见），脚本两组都认。Codex 自 T3 `7394d73abb`（2026-10-27）起改为在每线程配置里接收 T3 MCP，shell 拿不到会话。巡检线程需运行在 ACP 类 harness 或 pi 上。
+OpenCode 2 在 T3 中使用 `opencode` 实例，CPA 模型以 `cpa/` 开头，思考档位用 `variant`。快照脚本接受 `T3_ACP_MCP_ENDPOINT` 与 `T3_ACP_MCP_AUTHORIZATION` 或 `T3_MCP_URL` 与 `T3_MCP_BEARER_TOKEN`。先检查实际注入情况。Shell 没有会话时按 t3-patrol 的降级流程通过原生工具取证。
 
 ## 推进顺序
 

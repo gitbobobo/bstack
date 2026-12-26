@@ -1,16 +1,16 @@
 {
  "providers": [
   {
-   "providerInstanceId": "pi",
-   "driverKind": "pi",
-   "displayName": "Pi",
+   "providerInstanceId": "opencode",
+   "driverKind": "opencode",
+   "displayName": "OpenCode 2",
    "models": [
     {
-     "id": "cliproxyapi/gpt-6.3-astra",
+     "id": "cpa/gpt-6.3-astra",
      "label": "GPT 6.3 Astra",
      "options": [
       {
-       "id": "thinking",
+       "id": "variant",
        "values": [
         "low",
         "medium",
@@ -22,12 +22,12 @@
      ]
     },
     {
-     "id": "cliproxyapi/deepseek-v4.1-flash",
+     "id": "cpa/deepseek-v4.1-flash",
      "label": "deepseek-v4.1-flash",
      "options": [
       {
-       "id": "thinking",
-       "label": "Thinking",
+       "id": "variant",
+       "label": "Variant",
        "type": "select",
        "options": [
         {
@@ -48,12 +48,12 @@
      ]
     },
     {
-     "id": "cliproxyapi/glm-5.3-flash",
+     "id": "cpa/glm-5.3-flash",
      "label": "glm-5.3-flash",
      "options": [
       {
-       "id": "thinking",
-       "label": "Thinking",
+       "id": "variant",
+       "label": "Variant",
        "type": "select",
        "options": [
         {
@@ -73,12 +73,12 @@
      ]
     },
     {
-     "id": "cliproxyapi/grok-4.7",
+     "id": "cpa/grok-4.7",
      "label": "Grok 4.7",
      "options": [
       {
-       "id": "thinking",
-       "label": "Thinking",
+       "id": "variant",
+       "label": "Variant",
        "type": "select",
        "options": [
         {
@@ -102,12 +102,12 @@
      ]
     },
     {
-     "id": "cliproxyapi/grok-4.6",
+     "id": "cpa/grok-4.6",
      "label": "Grok 4.6",
      "options": [
       {
-       "id": "thinking",
-       "label": "Thinking",
+       "id": "variant",
+       "label": "Variant",
        "type": "select",
        "options": [
         {
@@ -226,7 +226,7 @@
       },
       {
        "id": "thought_level",
-       "label": "Thinking",
+       "label": "Variant",
        "type": "select",
        "options": [
         {
@@ -301,7 +301,7 @@
       },
       {
        "id": "thought_level",
-       "label": "Thinking",
+       "label": "Variant",
        "type": "select",
        "options": [
         {
