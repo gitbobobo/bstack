@@ -2,10 +2,10 @@
   "version": 1,
   "mode": "dry-run",
   "model": {
-    "instanceId": "opencode",
-    "model": "cpa/glm-5.3-flash",
+    "instanceId": "claudeAgent",
+    "model": "glm-5.3-flash",
     "options": {
-      "variant": "medium"
+      "effort": "medium"
     }
   },
   "runtimeMode": "full-access",

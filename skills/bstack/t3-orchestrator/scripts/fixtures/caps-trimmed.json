@@ -1,136 +1,52 @@
 {
  "providers": [
   {
-   "providerInstanceId": "opencode",
-   "driverKind": "opencode",
-   "displayName": "OpenCode 2",
+   "providerInstanceId": "claudeAgent",
+   "driverKind": "claudeAgent",
+   "displayName": "Claude Code",
    "models": [
     {
-     "id": "cpa/gpt-6.3-astra",
+     "id": "gpt-6.3-astra",
      "label": "GPT 6.3 Astra",
      "options": [
       {
-       "id": "variant",
+       "id": "effort",
        "values": [
         "low",
         "medium",
-        "high",
-        "xhigh",
-        "max"
-       ]
+        "high"
+       ],
+       "default": "high"
       }
      ]
     },
     {
-     "id": "cpa/deepseek-v4.1-flash",
+     "id": "deepseek-v4.1-flash",
      "label": "deepseek-v4.1-flash",
      "options": [
       {
-       "id": "variant",
-       "label": "Variant",
-       "type": "select",
-       "options": [
-        {
-         "id": "low",
-         "label": "Low"
-        },
-        {
-         "id": "medium",
-         "label": "Medium",
-         "isDefault": true
-        },
-        {
-         "id": "high",
-         "label": "High"
-        }
-       ]
+       "id": "effort",
+       "values": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "default": "high"
       }
      ]
     },
     {
-     "id": "cpa/glm-5.3-flash",
+     "id": "glm-5.3-flash",
      "label": "glm-5.3-flash",
      "options": [
       {
-       "id": "variant",
-       "label": "Variant",
-       "type": "select",
-       "options": [
-        {
-         "id": "low",
-         "label": "Low"
-        },
-        {
-         "id": "medium",
-         "label": "Medium"
-        },
-        {
-         "id": "high",
-         "label": "High"
-        }
-       ]
-      }
-     ]
-    },
-    {
-     "id": "cpa/grok-4.7",
-     "label": "Grok 4.7",
-     "options": [
-      {
-       "id": "variant",
-       "label": "Variant",
-       "type": "select",
-       "options": [
-        {
-         "id": "low",
-         "label": "Low"
-        },
-        {
-         "id": "medium",
-         "label": "Medium"
-        },
-        {
-         "id": "high",
-         "label": "High"
-        },
-        {
-         "id": "xhigh",
-         "label": "Extra High"
-        }
-       ]
-      }
-     ]
-    },
-    {
-     "id": "cpa/grok-4.6",
-     "label": "Grok 4.6",
-     "options": [
-      {
-       "id": "variant",
-       "label": "Variant",
-       "type": "select",
-       "options": [
-        {
-         "id": "low",
-         "label": "Low"
-        },
-        {
-         "id": "medium",
-         "label": "Medium"
-        },
-        {
-         "id": "high",
-         "label": "High"
-        },
-        {
-         "id": "xhigh",
-         "label": "Extra High"
-        },
-        {
-         "id": "max",
-         "label": "Max"
-        }
-       ]
+       "id": "effort",
+       "values": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "default": "high"
       }
      ]
     }

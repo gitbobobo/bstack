@@ -106,7 +106,7 @@ GitHub 与 Forgejo 合为一个托管平台适配器，底层分别走 `gh` 与 
 
 ## 快照通道
 
-OpenCode 2 在 T3 中使用 `opencode` 实例，CPA 模型以 `cpa/` 开头，思考档位用 `variant`。快照脚本接受 `T3_ACP_MCP_ENDPOINT` 与 `T3_ACP_MCP_AUTHORIZATION` 或 `T3_MCP_URL` 与 `T3_MCP_BEARER_TOKEN`。先检查实际注入情况。Shell 没有会话时按 t3-patrol 的降级流程通过原生工具取证。
+Claude Code 在 T3 中使用 `claudeAgent` 实例，CPA 模型使用原始 ID，思考档位用 `effort`。快照脚本接受 `T3_ACP_MCP_ENDPOINT` 与 `T3_ACP_MCP_AUTHORIZATION` 或 `T3_MCP_URL` 与 `T3_MCP_BEARER_TOKEN`。先检查实际注入情况。Shell 没有会话时按 t3-patrol 的降级流程通过原生工具取证。
 
 ## 推进顺序
 

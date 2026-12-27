@@ -19,16 +19,16 @@ export const ENVIRONMENTS_FILE = "environments.json";
 const OS = ["windows", "macos", "linux"];
 
 export const PATROL_MODEL = Object.freeze({
-  instanceId: "opencode",
-  model: "cpa/deepseek-v4.1-flash",
-  options: Object.freeze({ variant: "medium" }),
+  instanceId: "claudeAgent",
+  model: "deepseek-v4.1-flash",
+  options: Object.freeze({ effort: "medium" }),
 });
 
 // 研判与补货沿用独立模型配置，与执行线程统一使用 medium。
 export const PATROL_SUBAGENT_MODEL = Object.freeze({
-  instanceId: "opencode",
-  model: "cpa/deepseek-v4.1-flash",
-  options: Object.freeze({ variant: "medium" }),
+  instanceId: "claudeAgent",
+  model: "deepseek-v4.1-flash",
+  options: Object.freeze({ effort: "medium" }),
 });
 
 export const configDir = (env = process.env) => env.BSTACK_CONFIG_DIR || join(homedir(), ".config", "bstack");

@@ -16,12 +16,10 @@
 // 退出码：0 选出/校验通过；1 无可用候选或校验违规；2 参数错误。
 //
 // capabilities：--caps-file 传 orchestrator_capabilities 的 JSON；mtime 超 30 分钟告警并给「不可派」类判定标过期。
-// 缺省为降级模式：opencode 模型清单取自 `opencode models --standalone`，
-// 其余 provider 读 ${T3_CACHE_DIR:-~/.t3/caches}/<provider>.json，canRunChildTask 未验证。
-// 额度不在这里判断：opencode 入口由 cpa 自动路由，其余入口失败即换路。
+// 缺省为降级模式：provider 读 ${T3_CACHE_DIR:-~/.t3/caches}/<provider>.json，canRunChildTask 未验证。
+// 额度不在这里判断：claudeAgent 入口由 cpa 自动路由，其余入口失败即换路。
 
 import { readFileSync, realpathSync, statSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -68,10 +66,6 @@ function loadProviders(capsFile) {
     const caps = JSON.parse(readFileSync(capsFile, "utf8"));
     for (const p of Array.isArray(caps) ? caps : (caps.providers ?? [])) {
       const optionSpecs = new Map((p.models ?? []).map((m) => [m.id, optionSpec(m.options)]));
-      if (p.providerInstanceId === "opencode" && p.canRunChildTask && p.omittedModels > 0 &&
-          ![...optionSpecs.keys()].some((id) => id.startsWith("cpa/"))) {
-        warnings.push('OpenCode 2 目录已截断：用 orchestrator_capabilities({search:"cpa/"}) 补齐同环境的 models 后再选');
-      }
       providers.set(p.providerInstanceId, {
         runnable: p.canRunChildTask === true,
         reason: p.canRunChildTask ? undefined : (p.constraints ?? []).join("; ") || "canRunChildTask=false",
@@ -91,10 +85,6 @@ function loadProviders(capsFile) {
   }
   const cacheDir = process.env.T3_CACHE_DIR || join(homedir(), ".t3", "caches");
   for (const id of new Set(Object.values(MODELS).flatMap((m) => m.entries.map((e) => e.provider)))) {
-    if (id === "opencode") {
-      providers.set(id, loadOpenCodeModels());
-      continue;
-    }
     const file = join(cacheDir, `${id}.json`);
     let c;
     try {
@@ -114,27 +104,6 @@ function loadProviders(capsFile) {
   }
   warnings.push("降级模式：未提供 --caps-file，可派性与选项取值未验证；先落盘 orchestrator_capabilities 再重跑，MCP 工具确实不可用时才按本结果派发");
   return { providers, warnings };
-}
-
-// `opencode models --standalone` 每行一个 provider/model；不提供选项描述符，选项校验对 opencode 放行。
-function loadOpenCodeModels() {
-  // Windows 的 npm 入口可能是 .cmd，优先复用 T3 配置的原生可执行文件。
-  let configured;
-  try {
-    const home = process.env.T3CODE_HOME || join(homedir(), ".t3");
-    const settings = JSON.parse(readFileSync(join(home, "userdata", "settings.json"), "utf8"));
-    configured = settings.providerInstances?.opencode?.config?.binaryPath;
-  } catch { /* 没有 T3 配置时走 PATH */ }
-  const bin = process.env.T3_OPENCODE_BIN || configured || "opencode";
-  const r = spawnSync(bin, ["models", "--standalone"], { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
-  if (r.error || r.status !== 0) return unavailable(`\`${bin} models --standalone\` 失败：${r.error?.message ?? (r.stderr || `exit ${r.status}`).trim()}`);
-  const models = new Set();
-  for (const line of r.stdout.split("\n")) {
-    const id = line.trim();
-    if (/^[^/\s]+\/\S+$/.test(id)) models.add(id);
-  }
-  if (!models.size) return unavailable(`\`${bin} models --standalone\` 未列出任何模型`);
-  return { runnable: true, models, optionSpecs: new Map() };
 }
 
 // ---------- 模型与选项 ----------
