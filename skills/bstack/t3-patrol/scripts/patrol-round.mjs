@@ -90,8 +90,9 @@ export function packOf(snap, { dir, batches, watch = [], dispatch, issueSync = n
 }
 
 export const recoveryMessage = "【巡检恢复】请在原工作区核对已有工作，恢复到故障前的中断点，保留排队中的用户指令。本次维护只核验恢复情况。";
-const deviceStep = "复用本线最后一次无参 device_list 的 open=[] 回执（之后无新开或在途操作）；否则调用无参 device_list，仅有 open 时逐个按 hostId/deviceId 执行 device_close（Simlock/EAS 传 shutdown:true）并复查。回报 open 与失败项。";
-export const deviceCheckMessage = "【巡检】收结前核查设备锁：巡检未读到有效回执，本次请实际调用无参 device_list，若有 open 则逐个按 hostId/deviceId 执行 device_close（Simlock/EAS 传 shutdown:true）并复查。回报 open 与失败项，只核设备，不等确认。";
+const deviceQuery = "调用无参 device_list，若有 open 则逐个按 hostId/deviceId 执行 device_close（Simlock/EAS 传 shutdown:true）并复查。Code Mode 每次查询单独执行 `const r = await tools['<实际 T3 工具名>'].device_list({}); return {open:r.open,hostStatuses:r.hostStatuses}`。回报 open 与失败项。";
+const deviceStep = "复用本线最后一次无参 device_list 的 open=[] 回执（之后无新开或在途操作）；否则" + deviceQuery;
+export const deviceCheckMessage = "【巡检】收结前核查设备锁：巡检未读到有效回执，本次请实际" + deviceQuery + "只核设备，不等确认。";
 const cleanupStep = "若仍绑定未留壳的链接树，核实工作区干净、改动已合入且无他用后，按 `$git-prefs` 在当前树根运行 `empty-worktree.mjs` 留壳并删本地分支。";
 export const cleanupMessage = "【巡检】收结前回收当前工作树：" + cleanupStep + deviceStep + "只处理以上事项，不等确认。";
 const issueStep = "Fast Ship 全需求落地时补挂合并 PR、置工作流 done 并回读两项，保留开关状态（open + done 即完成，无需询问关单）；仍有必交段则保持进行中并说明。";
@@ -259,7 +260,7 @@ export function deviceRequestBlock(ev) {
   if (!check || check.needsReadback) return ev.error ?? check?.reason ?? "需补读设备锁证据";
   if (check.verified) return "已有设备锁证据，改核结案：" + check.evidenceRef;
   const prior = ev.activity?.findLast((i) => i.type === "user_message" && i.text?.startsWith("【巡检】收结前核查设备锁：巡检未读到有效回执"));
-  if (prior && !ev.activity.some((i) => i.pos > prior.pos && i.type === "dynamic_tool" && /(?:^|__)device_open$/.test(i.title))) {
+  if (prior && !ev.activity.some((i) => i.pos > prior.pos && i.type === "dynamic_tool" && (i.deviceOpened || /(?:^|__)device_open$/.test(i.title)))) {
     return "已请求核验且未见新开设备，核对原回执或记录阻塞";
   }
   return null;

@@ -131,6 +131,34 @@ test("远端长清单只续读最新一条；旧空回执不能掩盖新回执�
   assert.equal((await deviceCheckOf("t", "remote", { tailItems, read })).verified, false);
 });
 
+const query = "tools['t3-code-52a3e49d53f2d5d3'].device_list({})";
+function execute(code, output = { open: [] }) {
+  return { type: "dynamic_tool", status: "completed", text: JSON.stringify({ toolName: "execute", input: { code }, output: JSON.stringify(output) }) };
+}
+
+test("Code Mode 仅采信单次无过滤清单，重新开锁与在途操作阻止结案", async () => {
+  const list = execute(`const r = await ${query}; return {open:r.open,hostStatuses:r.hostStatuses}`);
+  const legacy = execute(`const r=await ${query};return {open:r.open,failures:Object.entries(r.hostStatuses).filter(([,s])=>s.status==='failed'||s.incompletePlatforms?.length)}`, { open: [], failures: [] });
+  const direct = execute(`return await ${query}`);
+  for (const item of [list, legacy, direct]) assert.equal(deviceCheckFromActivity([item]).verified, true);
+  const reopen = execute(query.replace("device_list", "device_open"));
+  const close = execute(query.replace("device_list", "device_close"));
+  for (const item of [
+    execute(`const d = await ${query}; return { open: d.open ?? [], devices: d.devices ?? [], hostStatuses: d.hostStatuses ?? {} };`),
+    execute(`return ${query.replace("{}", "{hostId:'h'}")}`),
+    execute(`const r=await ${query};return {open:[]}`),
+    execute(`return ${query}`, { open: ["busy"] }),
+    { ...list, textTruncated: true }, { ...close, status: "running" }, reopen,
+  ]) assert.equal(deviceCheckFromActivity([list, item]).verified, false, item.text);
+  assert.equal(deviceCheckFromActivity([list, reopen, close]).verified, false);
+  assert.equal(deviceCheckFromActivity([reopen, close, list]).verified, true);
+  const cut = { ...direct, itemId: "x", textTruncated: true, text: direct.text.slice(0, -8), nextTextOffset: direct.text.length - 8 };
+  const result = await deviceCheckOf("t", "remote", { tailItems: [cut], read: async () => ({
+    items: [{ ...cut, textTruncated: false, text: direct.text.slice(-8) }],
+  }) });
+  assert.equal(result.verified, true);
+});
+
 test("设备锁核查：仅完整、无过滤、目标自身的 device_list open=[] 且后续无新 device_open 才通过", async (t) => {
   assert.equal(parseArgs(["--thread", "t1@e1", "--devices"]).devices, true);
   const ok = deviceCheckFromActivity([
@@ -175,6 +203,10 @@ test("设备锁核查：仅完整、无过滤、目标自身的 device_list open
     ins.run("t-none", 1, "command_execution", "completed", "2026-12-07T10:00:00Z", JSON.stringify({ input: "echo hi" }));
     ins.run("t-reopen", 1, "dynamic_tool", "completed", "2026-12-07T10:00:00Z", JSON.stringify({ toolName: "device_list", input: {}, output: { open: [] } }));
     ins.run("t-reopen", 2, "dynamic_tool", "completed", "2026-12-07T10:01:00Z", JSON.stringify({ toolName: "device_open", input: {}, output: {} }));
+    ins.run("code", 1, "dynamic_tool", "completed", null, execute(`return ${query}`).text);
+    assert.equal((await deviceCheckLocal("code", { dbPath })).verified, true);
+    ins.run("code", 2, "dynamic_tool", "completed", null, execute(query.replace("device_list", "device_open")).text);
+    assert.equal((await deviceCheckLocal("code", { dbPath })).verified, false);
     db.close();
     assert.equal((await deviceCheckLocal("t-ok", { dbPath })).verified, true);
     assert.equal((await deviceCheckLocal("t-filtered", { dbPath })).verified, false);

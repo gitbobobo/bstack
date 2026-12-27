@@ -133,6 +133,44 @@ function parseDeviceListOpen(rawOutput) {
   return { ok: false, open: null };
 }
 
+// Code Mode 只接受单次全量查询的原样返回或固定投影。永不执行线程代码。
+const listCall = String.raw`tools\s*\[\s*["']t3-code-[\w-]+["']\s*\]\s*\.device_list\s*\(\s*\{\s*\}\s*\)`;
+const directList = new RegExp(String.raw`^\s*return[ \t]+(?:await\s+)?${listCall}\s*;?\s*$`);
+const projectedList = new RegExp(String.raw`^\s*const\s+(\w+)\s*=\s*await\s+${listCall}\s*;\s*return[ \t]+\{\s*open\s*:\s*\1\.open\s*([\s\S]*?)\}\s*;?\s*$`);
+function trustedList(code) {
+  if (directList.test(code)) return true;
+  const match = projectedList.exec(code);
+  if (!match) return false;
+  const [, name, rest] = match;
+  const fields = rest.replace(/\s/g, "");
+  return !fields || fields === "," || fields === ",hostStatuses:" + name + ".hostStatuses"
+    || fields === ",failures:Object.entries(" + name + ".hostStatuses).filter(([,s])=>s.status==='failed'||s.incompletePlatforms?.length)";
+}
+
+function deviceEvent(p, item = {}) {
+  const toolName = p?.toolName ?? p?.name ?? item.title ?? "";
+  if (/(?:^|__)device_(?:list|open|close)$/.test(toolName)) return { toolName, input: p?.input, output: p?.output };
+  if (!/(?:^|__)execute$/.test(toolName) && !(item.textTruncated && !p && /"toolName"\s*:\s*"execute"/.test(item.text))) return null;
+  const code = p?.input?.code ?? (item.textTruncated ? item.text : "");
+  if (typeof code !== "string") return null;
+  // 混合调用优先记新开，不能用同段中的空清单抵消它。
+  if (/\bdevice_open\b/.test(code)) return { toolName: "device_open" };
+  if (/\bdevice_list\b/.test(code)) {
+    if (!trustedList(code)) return { toolName: "device_list", untrusted: true };
+    return { toolName: "device_list", input: {}, output: p.output };
+  }
+  if (/\bdevice_close\b/.test(code)) return { toolName: "device_close" };
+  return null;
+}
+
+function activityDevice(item) {
+  if (item.type !== "dynamic_tool") return null;
+  let p;
+  try { p = JSON.parse(item.text); } catch {}
+  const event = deviceEvent(p, item);
+  return event && { ...event, truncated: Boolean(item.textTruncated || !p) };
+}
+
 function summarizeDeviceEvents(events, { source, complete }) {
   let deviceOpenCount = 0;
   let deviceCloseCount = 0;
@@ -157,6 +195,7 @@ function summarizeDeviceEvents(events, { source, complete }) {
       deviceCloseCount++;
     } else if (isList) {
       deviceListCount++;
+      if (ev.untrusted && !ev.truncated) { lastList = null; continue; }
       // 仅采信无截断、无 hostId 过滤、结果可完整结构化解析的 device_list：带 hostId 会漏掉其他宿主机上的锁。
       const inputKnown = ev.input !== undefined && ev.input !== null && typeof ev.input === "object" && !Array.isArray(ev.input);
       const hasHostFilter = inputKnown && ev.input.hostId != null && String(ev.input.hostId).trim() !== "";
@@ -227,9 +266,8 @@ export async function deviceCheckLocal(threadId, { dbPath } = {}) {
     for (const r of rows) {
       let p;
       try { p = JSON.parse(r.payload_json); } catch { continue; }
-      const toolName = p?.toolName ?? p?.name ?? "";
-      if (!/(?:^|__)device_(?:list|open|close)$/.test(toolName)) continue;
-      events.push({ ref: `ordinal ${r.ordinal}`, at: r.updated_at?.slice(0, 19) ?? null, status: r.status, toolName, input: p.input ?? {}, output: p.output, truncated: false });
+      const event = deviceEvent(p);
+      if (event) events.push({ ...event, ref: `ordinal ${r.ordinal}`, at: r.updated_at?.slice(0, 19) ?? null, status: r.status });
     }
     return summarizeDeviceEvents(events, { source: "local-db", complete: true });
   } catch {
@@ -245,21 +283,11 @@ export function deviceCheckFromActivity(items, { readToTail = true, threadId = n
     if (i.type !== "dynamic_tool") continue;
     // 排除从父线程/上游继承的活动项，只采信目标线程自身的回读。
     if (threadId && i.sourceThreadId && i.sourceThreadId !== threadId) continue;
-    const title = String(i.title ?? "");
-    let p = null;
-    if (typeof i.text === "string" && i.text.trim().startsWith("{")) {
-      try { p = JSON.parse(i.text); } catch {}
-    }
-    const toolName = p?.toolName ?? p?.name ?? title;
-    if (!/(?:^|__)device_(?:list|open|close)$/.test(toolName)) continue;
+    const event = activityDevice(i);
+    if (!event) continue;
     events.push({
-      ref: `pos ${i.position ?? i.pos ?? "?"}`,
-      at: i.updatedAt?.slice(0, 19) ?? i.at ?? null,
-      status: i.status,
-      toolName,
-      input: p && Object.hasOwn(p, "input") ? p.input : undefined,
-      output: p?.output,
-      truncated: Boolean(i.textTruncated || !p),
+      ...event, ref: `pos ${i.position ?? i.pos ?? "?"}`,
+      at: i.updatedAt?.slice(0, 19) ?? i.at ?? null, status: i.status,
     });
   }
   return summarizeDeviceEvents(events, { source: "mcp-activity", complete: readToTail });
@@ -287,7 +315,7 @@ export async function deviceCheckOf(threadId, environmentId, { localEnvironmentI
     if (local) return local;
   }
   const items = [...(tailItems ?? [])];
-  const last = items.findLastIndex((i) => i.type === "dynamic_tool" && (!i.sourceThreadId || i.sourceThreadId === threadId) && /(?:^|__)device_list$/.test(i.title));
+  const last = items.findLastIndex((i) => i.type === "dynamic_tool" && (!i.sourceThreadId || i.sourceThreadId === threadId) && /(?:^|__)device_list$/.test(activityDevice(i)?.toolName));
   if (readToTail && items[last]?.textTruncated) {
     items[last] = await completeList(items[last], { threadId, environmentId }, read);
   }
@@ -350,6 +378,7 @@ export async function threadEvidence(spec, { items = 30, chars = 1500, messageCh
         pos: i.position,
         at: i.updatedAt?.slice(0, 19),
         type: i.type,
+        ...(devices && (!i.sourceThreadId || i.sourceThreadId === threadId) && activityDevice(i)?.toolName === "device_open" ? { deviceOpened: true } : {}),
         ...(i.title ? { title: i.title } : {}),
         ...(i.type === "user_message" ? { from: i.createdBy === "user" ? "用户" : "注入", messageId: i.messageId } : {}),
         text: clip(i.text, i.type === "assistant_message" || i.type === "user_message" ? msgChars : chars),

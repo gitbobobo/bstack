@@ -56,6 +56,9 @@ test("设备单项核验：已有证据、待补读或已经发过就阻断，�
   assert.equal(deviceRequestBlock(ev), null);
   ev.activity.push({ pos: 1, type: "user_message", text: deviceCheckMessage });
   assert.ok(deviceRequestBlock(ev));
+  ev.activity.push({ pos: 2, type: "dynamic_tool", title: "execute", deviceOpened: true });
+  assert.equal(deviceRequestBlock(ev), null);
+  ev.activity.pop();
   ev.activity.push({ pos: 2, type: "dynamic_tool", title: "mcp__t3-code__device_open" });
   assert.equal(deviceRequestBlock(ev), null);
 });
