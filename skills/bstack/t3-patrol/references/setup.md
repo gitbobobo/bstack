@@ -17,7 +17,7 @@ exit 0 且 `environmentsFile` 无 unlisted/missing/errors（exit 2 参见巡检�
 ## 3. 询问偏好
 按默认分组问（答「默认」跳）：
 - **容量 `capacity`**：heavy/general 仅活跃线占。列 `t3_project_list` 写 `projects:[{repo,pool}]`（完整 `canonicalKey`，未配归 general）；问 `devices:[{device,pools:{heavy,general}}]` 与本机 `minFreeDiskGB`。
-- **其余**：`thresholds`/`subagents`/`triage`/`convergenceAudit`/`schedule.everyMinutes`（≥1）。
+- **其余**：`thresholds`/`subagents.judgeBatch`（仅控制每批输入条数）/`triage`/`convergenceAudit`/`schedule.everyMinutes`（≥1）。
 - **派活**：未配 `t3-dispatch.json` 走 [t3-dispatch 初始化](../../t3-dispatch/references/setup.md)，mode 先 `dry-run`（不派 `off`）。
 
 ## 4. 写配置并试跑

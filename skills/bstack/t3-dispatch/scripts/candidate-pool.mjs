@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 派活题库：跨轮保存已研判的候选，不是认领台账。补货子代理按仓库写入，出队（dispatch-queue）与派出（dispatch-launch）移除。
+// 派活题库：跨轮保存已研判的候选，不是认领台账。主代理按仓库写入，出队（dispatch-queue）与派出（dispatch-launch）移除。
 // list [--repo <key>]：只读；validate --file <patch.json>：离线预检（revision 可省）；apply --repo <key> --file <patch.json>：带版本校验的原子更新。
 // patch: { revision: <list 返回的 revision>, upsert: [...], remove: [id...] }；upsert 保留已有条目的位置，新条目追加在末尾，出队按数组顺序。
 // 库存只算未过期（stock.maxAgeHours）的 ready 条目；每仓库最多 60 条。过期不自动删除，避免丢失阻塞与待核断点。
@@ -147,7 +147,7 @@ export function applyPatch({ repo, patch, env = process.env }) {
   }
 }
 
-// 出队或派出后移除：每次重读 revision，版本冲突（补货子代理同时写入）重试一次。
+// 出队或派出后移除：每次重读 revision，版本冲突（主代理同时写入）重试一次。
 export function removeIds({ repo, ids, env = process.env }) {
   if (!ids.length) return null;
   for (let attempt = 0; ; attempt++) {

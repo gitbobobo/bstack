@@ -17,7 +17,7 @@ description: 补货题库并出队建工作树线程派活。给设备派任务�
 巡检 `patrol-round start` 已代跑。独立调用（`T=/tmp/t3-dispatch`）：
 `node $P/patrol-snapshot.mjs --capacity-only > $T-cap.json && node $S/dispatch-plan.mjs --capacity $T-cap.json --brief-dir $T-briefs > $T-plan.json`
 
-每份 briefs 并行 `delegate_task(role:"research",mode:"async")`：`派活补货：按 <技能目录>/references/refill.md 处理 <brief>。不再派子代理。` 每切片有 taskId 或失败原因，`repos[].skip` 入报告。
+主代理按 [补货规则](references/refill.md) 逐仓直接处理每份 brief，不委派。沿用题库已有结论，按 nextCheck 续查，避免跨轮重复取证。记录各仓入库结果、未完成原因和 `skip`。
 
 ## 3. 出队
 刷新 `$T-cap.json` 后 `node $S/dispatch-queue.mjs --capacity $T-cap.json [--user] > $T-queue.json`；点名问题写计划跑 `node $S/dispatch-launch.mjs --plan <文件>`。
@@ -28,4 +28,4 @@ description: 补货题库并出队建工作树线程派活。给设备派任务�
 - dropped 已移库、recheck 改待核；idle 逐池转述余位与 reason。交接/派出须有 link+回读态或 error+归还；额度失败补救一次或记证据。
 
 ## 4. 报告
-派活（模型依据、编号/标题/设备/link/理由，dry-run 标未执行）；题库（库存/目标、移出/重核数、补货 taskId/skip）；空位（余位+idle.reason+补货去向）；待办（归还/准备失败、警告、读写失败）。
+派活（模型依据、编号/标题/设备/link/理由，dry-run 标未执行）；题库（库存/目标、移出/重核数、补货结果/断点/skip）；空位（余位+idle.reason+补货去向）；待办（归还/准备失败、警告、读写失败）。

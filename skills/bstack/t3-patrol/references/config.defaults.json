@@ -20,8 +20,7 @@
     "convergenceResendHours": 24
   },
   "subagents": {
-    "judgeBatch": 4,
-    "maxConcurrent": 3
+    "judgeBatch": 4
   },
   "convergenceAudit": {
     "openHours": 12,

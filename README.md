@@ -34,11 +34,11 @@ T3 Code 多 harness 编排：从实现/顾问两类固定档位的模型池选 h
 
 ### t3-patrol
 
-定时巡检各 T3 环境的业务线程：维护命名、恢复故障、代发审查收敛后的收尾指令，处理已合并线程的跨环境核单、按目标端版本依赖交接与结案（Fast Ship 以 `done` 为准），只替巡检派出或交接创建的线程推进开发与复审。[SKILL.md](skills/bstack/t3-patrol/SKILL.md)
+主代理直接研判各 T3 环境的业务线程并按需补货：维护命名、恢复故障、代发审查收敛后的收尾指令，处理已合并线程的跨环境核单、按目标端版本依赖交接与结案（Fast Ship 以 `done` 为准），只替巡检派出或交接创建的线程推进开发与复审。[SKILL.md](skills/bstack/t3-patrol/SKILL.md)
 
 ### t3-dispatch
 
-补货子代理把候选研判进跨轮题库（按仓库总量和各设备可派缺口备货），有空位时跨轮公平轮询仓库、仓内按题库顺序出队，复核来源、查重、核仓库身份后建工作树线程。[SKILL.md](skills/bstack/t3-dispatch/SKILL.md)
+主代理把候选研判进跨轮题库（按仓库总量和各设备可派缺口备货），有空位时跨轮公平轮询仓库、仓内按题库顺序出队，复核来源、查重、核仓库身份后建工作树线程。[SKILL.md](skills/bstack/t3-dispatch/SKILL.md)
 
 ### acceptance-digest
 

@@ -1,16 +1,16 @@
 #!/usr/bin/env node
-// 补货清单：按题库缺口为每个仓库列待研判候选，并为补货子代理各写一份输入切片。题库是派活的唯一出队来源，本脚本不分配空位。
+// 补货清单：按题库缺口为每个仓库列待研判候选，并为主代理各写一份输入切片。题库是派活的唯一出队来源，本脚本不分配空位。
 //
 // 用法：node dispatch-plan.mjs --capacity <快照> [--brief-dir <目录>] [--excerpt 0]
 // 快照可以是完整快照或 --capacity-only（都带 environments[].projects/capacity/openThreads）。
 // 输出 { refill: [refillStatus…], repos: [{ repo, deficit, devices, shortlist, excluded, parked, poolMissing, ledgerStale, more, skip? }], briefs, warnings }：
 //   refill      各仓库目标库存（stock.multiplier × 可派设备所属池名额）、未过期 ready 库存与缺口
 //   shortlist   缺口仓库的待研判候选（已在库存里的不再列），粗排后取前 max(5, 缺口×2) 条；pooled 是池里已有的过期/阻塞/待核旧结论
-//   excluded    台账在派、暂缓标签或回读确认未结线程命中（范围待子代理复核）的项
+//   excluded    台账在派、暂缓标签或回读确认未结线程命中（范围待主代理复核）的项
 //   parked      池里 stock.recheckHours 内的阻塞/待核结论且来源没更新过：不重复研判，到期或来源更新后回到 shortlist
-//   poolMissing 池里有、准入列表已没有的条目：子代理核实后移除
-//   ledgerStale 台账在派、但线程已不在可达环境的未结列表里（或认领未记线程）：子代理对账
-//   skip        以上都没有待办时的原因：不写切片、不派补货子代理
+//   poolMissing 池里有、准入列表已没有的条目：主代理核实后移除
+//   ledgerStale 台账在派、但线程已不在可达环境的未结列表里（或认领未记线程）：主代理对账
+//   skip        以上都没有待办时的原因：不写切片、跳过补货
 // 粗排只是排序提示：按标题与标签关键词归类（崩溃/丢数据 → 门禁/构建/发版 → 安全 → 功能错误 → 性能 → 体验 → 重构），用户优先标签在先。
 
 import { execFile } from "node:child_process";
@@ -107,7 +107,7 @@ export function buildPlan({ capacity, config, environments, ledger, listOf, cand
   return { refill, repos };
 }
 
-// 补货子代理只在有待办时派：待研判候选、需复核的线程命中、池里失效条目或台账对账。查重会改 shortlist，须在其后调用。
+// 仅有待办时生成补货切片：待研判候选、需复核的线程命中、池里失效条目或台账对账。查重会改 shortlist，须在其后调用。
 export function skipReasonOf(r) {
   if (r.shortlist.length || r.deviceReviews?.length || r.poolMissing?.length || r.ledgerStale?.length || r.excluded.some((e) => e.duplicateReview)) return null;
   const count = (re) => r.excluded.filter((e) => re.test(e.reason)).length;
@@ -118,7 +118,7 @@ export function skipReasonOf(r) {
 const SCRIPTS = dirname(fileURLToPath(import.meta.url));
 export const briefName = (repo) => `${repo.replace(/[^\w.-]+/g, "_")}.json`;
 
-// 补货子代理的唯一输入：只含本仓库的切片与命令用法，附带池 revision 与 deviceReviews 原条目，省掉子代理反复调脚本。
+// 主代理的唯一输入：只含本仓库的切片与命令用法，附带池 revision 与 deviceReviews 原条目，省掉主代理反复调脚本。
 export function repoBriefOf(plan, repo, { capacity, ledger = [], scripts = SCRIPTS, poolRevision = null, candidatePool = null } = {}) {
   const r = plan.repos.find((x) => x.repo === repo);
   const s = plan.refill.find((x) => x.repo === repo);

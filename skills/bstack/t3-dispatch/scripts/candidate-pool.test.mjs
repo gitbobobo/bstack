@@ -115,7 +115,7 @@ console.log(JSON.stringify({code:0,data}));`);
   let plan = JSON.parse(result.stdout);
   assert.deepEqual([plan.refill[0].target, plan.refill[0].stock, plan.refill[0].deficit], [3, 1, 2]);
   assert.deepEqual(plan.repos[0].shortlist.map((c) => c.id), ["b"]);
-  assert.ok(!readFileSync(trace, "utf8").includes("/api/issues/"), "补货清单只读元数据，正文留给补货子代理");
+  assert.ok(!readFileSync(trace, "utf8").includes("/api/issues/"), "补货清单只读元数据，正文留给主代理");
   assert.equal(readFileSync(poolPath(base), "utf8"), before);
   assert.equal(existsSync(join(dir, "state", "t3-dispatch.jsonl")), false);
   applyPatch({ repo: REPO, env: base, patch: { revision: readPool(base).revision, upsert: [entry("a", { state: "pending", deferredBy: "evidence", source: null })], remove: [] } });

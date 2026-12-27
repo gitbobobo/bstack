@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 巡检一轮的脚本骨架：主代理只读 start 的决策包、派子代理、审批决定、跑 run 与 finish。
+// 巡检一轮的脚本骨架：主代理读 start 的决策包、研判与补货、审批决定、跑 run 与 finish。
 //
 // 用法（--dir 缺省为本轮隔离目录 /tmp/t3-patrol/round-<时间戳>，review/run/finish 自动沿用最近目录）：
 //   node patrol-round.mjs start [--self <本线程 id>] [--dir <目录>]
@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { call, connect, hasSession, NO_SESSION, pool } from "./t3-mcp.mjs";
 import { isSettle, runCalls, watchAll } from "./patrol-batch.mjs";
 import { inspectMaintenance } from "./patrol-maintenance.mjs";
-import { PATROL_MODEL, PATROL_SUBAGENT_MODEL } from "./patrol-config.mjs";
+import { PATROL_MODEL } from "./patrol-config.mjs";
 import { deviceCheckLocal, deviceToolName, prEvidence, threadEvidence } from "./patrol-evidence.mjs";
 import { runSnapshot } from "./patrol-snapshot.mjs";
 import { commitRound, loadState, managedKeys, putHandoff, recordDecisions, resolveHandoff, saveState, threadKey } from "./patrol-state.mjs";
@@ -75,14 +75,13 @@ export function packOf(snap, { dir, batches, watch = [], dispatch, issueSync = n
   if (ef.unlisted?.length || ef.missing?.length) warnings.push(`environments.json 与本轮环境不一致：unlisted ${ef.unlisted?.length ?? 0}，missing ${ef.missing?.length ?? 0}，按 snapshot.md「设备对照」重认`);
   return {
     dir, snapshot: join(dir, "snapshot.json"), generatedAt: snap.generatedAt,
-    triage: snap.triage, lastRound: snap.lastRound, modelSelection: PATROL_MODEL, subagentModelSelection: PATROL_SUBAGENT_MODEL,
+    triage: snap.triage, lastRound: snap.lastRound, modelSelection: PATROL_MODEL,
     ...(warnings.length ? { warnings } : {}),
     ...([...(snap.config?.errors ?? []), ...(ef.errors ?? [])].length ? { errors: [...(snap.config?.errors ?? []), ...(ef.errors ?? [])] } : {}),
     unreachable: (snap.unreachable ?? []).map((u) => u.alias ?? u.label),
     environments: envs,
     watch: { added: watch.filter((w) => w.result).length, skipped: watch.filter((w) => w.skipped).length, failed: failedWatch.map((w) => `${w.url}：${w.error}`) },
     ...(issueSync && (issueSync.synced?.length || issueSync.errors?.length) ? { issueSync } : {}),
-    maxConcurrent: snap.config?.subagents?.maxConcurrent ?? 3,
     judge: batches.map((b, i) => ({ file: join(dir, `judge-${i + 1}.json`), out: join(dir, `judge-${i + 1}.out.json`), env: b.alias, items: b.items.length })),
     handoffs: (snap.pendingHandoffs ?? []).map((h) => ({ source: h.sourceLink, target: h.targetEnvironmentId ?? (h.candidates ?? []).map((c) => c.label ?? c.targetEnvironmentId).join("/"), blocker: h.blocker, launched: h.launchedThreadLink ?? null })),
     dispatch,
@@ -137,7 +136,7 @@ function contextOf(snap) {
   };
 }
 
-// 预取研判所需轻量证据（尾活动、排队项、设备锁、问题 PR 详情），消除子代理反复手工补读与重跑快照。
+// 预取研判所需轻量证据（尾活动、排队项、设备锁、问题 PR 详情），避免反复手工补读与重跑快照。
 async function prefetchJudge(snap, batches) {
   const localEnvironmentId = snap.localEnvironmentId ?? null;
   const tasks = [];

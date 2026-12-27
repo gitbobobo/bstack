@@ -40,7 +40,7 @@ PR 合并且 `$pr-finish` 完成、带 `pendingHandoff` 或 `kind:"handoff"` 时
 - **来源 issue**：`no-followup`/`release-deferred` 有来源时须回读合并 PR 已挂、工作流为 `done`。Fast Ship `open + done` 即达标，已有 `closed + done` 也保留原状；`accepted` 保持进行中。
 
 ### 跨环境核单
-仅关闭被拒（如 40301）且上述两项已证齐，直接核其余门槛。目标环境缺 PR 或工作流回读、缺工具或同步失败：子代理写 `issueReview`（项目、来源 issue UUID 或编号、合并 PR、缺项及错误），同时判其余门槛。主巡检审批时：
+仅关闭被拒（如 40301）且上述两项已证齐，直接核其余门槛。目标环境缺 PR 或工作流回读、缺工具或同步失败：研判时写 `issueReview`（项目、来源 issue UUID 或编号、合并 PR、缺项及错误），同时判其余门槛。主巡检审批时：
 1. 用巡检机 Fast Ship MCP 按原任务核项目、问题与 PR，`fastship_get_issue` 核 `pull_requests` 与 `workflow_status`。编号须先定位唯一 UUID。已齐直接用新证据重判。
 2. 确认无必交段或已按「发布择时」记录后，按缺项补挂 PR、置 `done`，回读两项。记录编号、读回值及时间，齐则当轮重判 settle。仍无法关联或同步工作流，记具体缺项与恢复条件，保留线程；目标端独立的留壳、核锁照走。凭据留在各自环境。
 

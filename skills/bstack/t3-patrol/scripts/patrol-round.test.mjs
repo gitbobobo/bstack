@@ -66,7 +66,6 @@ test("设备单项核验：已有证据、待补读或已经发过就阻断，�
 });
 
 const modelSelection = { instanceId: "claudeAgent", model: "deepseek-v4.1-flash", options: { effort: "medium" } };
-const subagentModelSelection = { instanceId: "claudeAgent", model: "deepseek-v4.1-flash", options: { effort: "medium" } };
 const cand = (id, triage, extra = {}) => ({ id, link: `<${id}>`, title: `T${id}`, triage, triageReasons: [], ...extra });
 const snap = (extra = {}) => ({
   generatedAt: "2026-11-02T00:00:00Z", lastRound: null, triage: { full: false, since: "x" },
@@ -90,7 +89,7 @@ test("本轮及上轮额度失败不改变决策包或研判输入的固定模�
   const batches = judgeBatches(s);
   const pack = packOf(s, { dir: "/d", batches });
   assert.deepEqual(pack.modelSelection, modelSelection);
-  assert.deepEqual(pack.subagentModelSelection, subagentModelSelection);
+  assert.ok(!Object.hasOwn(pack, "subagentModelSelection"));
   assert.equal(pack.tier, undefined);
   const input = judgeInput(s, batches[0], { out: "/o.json" });
   assert.deepEqual(input.modelSelection, modelSelection);
@@ -122,7 +121,7 @@ test("决策包只给计数、批次与派活状态，不含候选详情", () =>
   assert.equal(pack.environments[0].hot, 3);
   assert.deepEqual(pack.watch, { added: 1, skipped: 1, failed: ["u：e"] });
   assert.equal(pack.judge[0].file, join("/d", "judge-1.json"));
-  assert.equal(pack.maxConcurrent, 3, "未配置时同时最多 3 个子代理");
+  assert.ok(!Object.hasOwn(pack, "maxConcurrent"));
   assert.ok(pack.warnings.some((w) => /设备对照/.test(w)));
   assert.ok(!JSON.stringify(pack).includes("triageReasons"));
 });
