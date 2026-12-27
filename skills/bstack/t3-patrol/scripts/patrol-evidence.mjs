@@ -136,9 +136,10 @@ function parseDeviceListOpen(rawOutput) {
 // Code Mode 只接受单次全量查询的原样返回或固定投影。永不执行线程代码。
 const listCall = String.raw`tools\s*\[\s*["']t3-code-[\w-]+["']\s*\]\s*\.device_list\s*\(\s*\{\s*\}\s*\)`;
 const directList = new RegExp(String.raw`^\s*return[ \t]+(?:await\s+)?${listCall}\s*;?\s*$`);
+const returnedList = new RegExp(String.raw`^\s*const\s+([a-zA-Z_$][\w$]*)\s*=\s*await\s+${listCall}\s*;\s*return[ \t]+\1\s*;?\s*$`);
 const projectedList = new RegExp(String.raw`^\s*const\s+(\w+)\s*=\s*await\s+${listCall}\s*;\s*return[ \t]+\{\s*open\s*:\s*\1\.open\s*([\s\S]*?)\}\s*;?\s*$`);
 function trustedList(code) {
-  if (directList.test(code)) return true;
+  if (directList.test(code) || returnedList.test(code)) return true;
   const match = projectedList.exec(code);
   if (!match) return false;
   const [, name, rest] = match;
@@ -147,9 +148,14 @@ function trustedList(code) {
     || fields === ",failures:Object.entries(" + name + ".hostStatuses).filter(([,s])=>s.status==='failed'||s.incompletePlatforms?.length)";
 }
 
+export function deviceToolName(name) {
+  return /(?:^t3-code\.|^|__)(device_(?:list|open|close))$/.exec(name)?.[1];
+}
+
 function deviceEvent(p, item = {}) {
   const toolName = p?.toolName ?? p?.name ?? item.title ?? "";
-  if (/(?:^|__)device_(?:list|open|close)$/.test(toolName)) return { toolName, input: p?.input, output: p?.output };
+  const action = deviceToolName(toolName);
+  if (action) return { toolName: action, input: p?.input, output: p?.output };
   if (!/(?:^|__)execute$/.test(toolName) && !(item.textTruncated && !p && /"toolName"\s*:\s*"execute"/.test(item.text))) return null;
   const code = p?.input?.code ?? (item.textTruncated ? item.text : "");
   if (typeof code !== "string") return null;
@@ -183,9 +189,9 @@ function summarizeDeviceEvents(events, { source, complete }) {
   for (const ev of events) {
     const name = String(ev.toolName ?? "");
     const status = String(ev.status ?? "");
-    const isList = /(?:^|__)device_list$/.test(name);
-    const isOpen = /(?:^|__)device_open$/.test(name);
-    const isClose = /(?:^|__)device_close$/.test(name);
+    const isList = name === "device_list";
+    const isOpen = name === "device_open";
+    const isClose = name === "device_close";
     if (!isList && !isOpen && !isClose) continue;
     if (["pending", "running", "waiting"].includes(status)) pendingDeviceOp = true;
     if (isOpen) {
@@ -315,7 +321,7 @@ export async function deviceCheckOf(threadId, environmentId, { localEnvironmentI
     if (local) return local;
   }
   const items = [...(tailItems ?? [])];
-  const last = items.findLastIndex((i) => i.type === "dynamic_tool" && (!i.sourceThreadId || i.sourceThreadId === threadId) && /(?:^|__)device_list$/.test(activityDevice(i)?.toolName));
+  const last = items.findLastIndex((i) => i.type === "dynamic_tool" && (!i.sourceThreadId || i.sourceThreadId === threadId) && activityDevice(i)?.toolName === "device_list");
   if (readToTail && items[last]?.textTruncated) {
     items[last] = await completeList(items[last], { threadId, environmentId }, read);
   }

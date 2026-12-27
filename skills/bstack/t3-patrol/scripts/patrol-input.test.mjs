@@ -136,14 +136,32 @@ function execute(code, output = { open: [] }) {
   return { type: "dynamic_tool", status: "completed", text: JSON.stringify({ toolName: "execute", input: { code }, output: JSON.stringify(output) }) };
 }
 
+function dotted(action) {
+  return { type: "dynamic_tool", text: JSON.stringify({ toolName: "t3-code.device_" + action, input: {}, output: { open: [] } }) };
+}
+
+test("点号前缀设备清单与重新开锁按事件顺序核验", () => {
+  const list = dotted("list");
+  const reopen = dotted("open");
+  const close = dotted("close");
+  assert.equal(deviceCheckFromActivity([list]).verified, true);
+  assert.equal(deviceCheckFromActivity([execute(`return ${query}`), reopen, close]).verified, false);
+  assert.equal(deviceCheckFromActivity([list, { ...close, status: "running" }]).verified, false);
+  assert.equal(deviceCheckFromActivity([reopen, close, list]).verified, true);
+  assert.equal(deviceCheckFromActivity([{ ...list, text: list.text.replace("t3-code.", "other.") }]).verified, false);
+});
+
 test("Code Mode 仅采信单次无过滤清单，重新开锁与在途操作阻止结案", async () => {
   const list = execute(`const r = await ${query}; return {open:r.open,hostStatuses:r.hostStatuses}`);
   const legacy = execute(`const r=await ${query};return {open:r.open,failures:Object.entries(r.hostStatuses).filter(([,s])=>s.status==='failed'||s.incompletePlatforms?.length)}`, { open: [], failures: [] });
   const direct = execute(`return await ${query}`);
-  for (const item of [list, legacy, direct]) assert.equal(deviceCheckFromActivity([item]).verified, true);
+  for (const item of [list, legacy, direct, execute(`const r = await ${query};\nreturn r;`)]) assert.equal(deviceCheckFromActivity([item]).verified, true);
   const reopen = execute(query.replace("device_list", "device_open"));
   const close = execute(query.replace("device_list", "device_close"));
   for (const item of [
+    execute(`const r = await ${query}; return other;`),
+    execute(`const r = await ${query}; r.open = []; return r;`),
+    execute(`const r = await ${query}; return r;`, { open: ["busy"] }),
     execute(`const d = await ${query}; return { open: d.open ?? [], devices: d.devices ?? [], hostStatuses: d.hostStatuses ?? {} };`),
     execute(`return ${query.replace("{}", "{hostId:'h'}")}`),
     execute(`const r=await ${query};return {open:[]}`),
@@ -203,6 +221,10 @@ test("设备锁核查：仅完整、无过滤、目标自身的 device_list open
     ins.run("t-none", 1, "command_execution", "completed", "2026-12-07T10:00:00Z", JSON.stringify({ input: "echo hi" }));
     ins.run("t-reopen", 1, "dynamic_tool", "completed", "2026-12-07T10:00:00Z", JSON.stringify({ toolName: "device_list", input: {}, output: { open: [] } }));
     ins.run("t-reopen", 2, "dynamic_tool", "completed", "2026-12-07T10:01:00Z", JSON.stringify({ toolName: "device_open", input: {}, output: {} }));
+    ins.run("dot", 1, "dynamic_tool", "completed", null, dotted("list").text);
+    assert.equal((await deviceCheckLocal("dot", { dbPath })).verified, true);
+    ins.run("dot", 2, "dynamic_tool", "completed", null, dotted("open").text);
+    assert.equal((await deviceCheckLocal("dot", { dbPath })).verified, false);
     ins.run("code", 1, "dynamic_tool", "completed", null, execute(`return ${query}`).text);
     assert.equal((await deviceCheckLocal("code", { dbPath })).verified, true);
     ins.run("code", 2, "dynamic_tool", "completed", null, execute(query.replace("device_list", "device_open")).text);

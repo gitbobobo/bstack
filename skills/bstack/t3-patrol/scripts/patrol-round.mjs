@@ -22,7 +22,7 @@ import { call, connect, hasSession, NO_SESSION, pool } from "./t3-mcp.mjs";
 import { isSettle, runCalls, watchAll } from "./patrol-batch.mjs";
 import { inspectMaintenance } from "./patrol-maintenance.mjs";
 import { PATROL_MODEL, PATROL_SUBAGENT_MODEL } from "./patrol-config.mjs";
-import { deviceCheckLocal, prEvidence, threadEvidence } from "./patrol-evidence.mjs";
+import { deviceCheckLocal, deviceToolName, prEvidence, threadEvidence } from "./patrol-evidence.mjs";
 import { runSnapshot } from "./patrol-snapshot.mjs";
 import { commitRound, loadState, managedKeys, putHandoff, recordDecisions, resolveHandoff, saveState, threadKey } from "./patrol-state.mjs";
 
@@ -260,7 +260,7 @@ export function deviceRequestBlock(ev) {
   if (!check || check.needsReadback) return ev.error ?? check?.reason ?? "需补读设备锁证据";
   if (check.verified) return "已有设备锁证据，改核结案：" + check.evidenceRef;
   const prior = ev.activity?.findLast((i) => i.type === "user_message" && i.text?.startsWith("【巡检】收结前核查设备锁：巡检未读到有效回执"));
-  if (prior && !ev.activity.some((i) => i.pos > prior.pos && i.type === "dynamic_tool" && (i.deviceOpened || /(?:^|__)device_open$/.test(i.title)))) {
+  if (prior && !ev.activity.some((i) => i.pos > prior.pos && i.type === "dynamic_tool" && (i.deviceOpened || deviceToolName(i.title) === "device_open"))) {
     return "已请求核验且未见新开设备，核对原回执或记录阻塞";
   }
   return null;
