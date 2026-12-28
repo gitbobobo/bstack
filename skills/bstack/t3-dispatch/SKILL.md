@@ -9,6 +9,7 @@ description: 补货题库并出队建工作树线程派活。给设备派任务�
 ## 1. 前提
 - `node $S/dispatch-config.mjs`：errors 停交用户；warnings 入报告；repos 空经 bstack-setup 配 [setup.md](references/setup.md)。
 - 巡检由脚本判 mode(off/dry-run/auto) 与 `~/.config/bstack/PAUSE`；当面派活加 `--user` 按指定设备与数量执行。
+- 定时任务巡检模式下，主线程核准容量后按 `t3-patrol` 委托指定本机 Shell 辅助代理执行单次 `dispatch-queue.mjs --capacity <文件> --patrol`，属于已授权的巡检出队执行通道（不视为缺少用户派活授权）；辅助仅用自身会话执行并返回退出码与路径，禁止重试、改参、再派人或转交凭据。
 
 ### 派活模型
 巡检 `--patrol` 用固定模型；独立调用优先用户/项目指定，缺省用配置 model；未指定且额度失败按 [failures.md](../t3-orchestrator/references/failures.md) 换路。

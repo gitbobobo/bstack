@@ -20,6 +20,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./patrol-config.mjs";
+import { commandTextOf } from "./patrol-triage.mjs";
 import { call, connect, hasSession, NO_SESSION, pool } from "./t3-mcp.mjs";
 import { configure as configurePr, prDetailOf } from "./pr-live.mjs";
 
@@ -387,7 +388,9 @@ export async function threadEvidence(spec, { items = 30, chars = 1500, messageCh
         ...(devices && (!i.sourceThreadId || i.sourceThreadId === threadId) && activityDevice(i)?.toolName === "device_open" ? { deviceOpened: true } : {}),
         ...(i.title ? { title: i.title } : {}),
         ...(i.type === "user_message" ? { from: i.createdBy === "user" ? "用户" : "注入", messageId: i.messageId } : {}),
-        text: clip(i.text, i.type === "assistant_message" || i.type === "user_message" ? msgChars : chars),
+        text: i.type === "command_execution"
+          ? commandTextOf(i, chars)
+          : clip(i.text, i.type === "assistant_message" || i.type === "user_message" ? msgChars : chars),
       })),
     };
   } catch (e) {

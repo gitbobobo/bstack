@@ -236,3 +236,35 @@ test("设备锁核查：仅完整、无过滤、目标自身的 device_list open
     assert.equal((await deviceCheckLocal("t-reopen", { dbPath })).verified, false);
   }
 });
+
+test("threadEvidence 兼容新版 command_execution（commandInput/commandOutput），不吞空命令与留壳证据", async () => {
+  const { threadEvidence } = await import("./patrol-evidence.mjs");
+  const read = async (_tool, args) => {
+    if (args.afterPosition === -1) {
+      return {
+        thread: { title: "#1527", status: "completed", providerInstanceId: "codex", model: "gpt-6.3-astra", itemCount: 2, pullRequests: [] },
+        recentRuns: [],
+        items: [{ position: 0, type: "user_message", text: "修复体验" }],
+      };
+    }
+    return {
+      thread: { itemCount: 2 },
+      hasMore: false,
+      earlierPosition: null,
+      items: [
+        {
+          position: 1,
+          updatedAt: "2026-12-28T02:59:01Z",
+          type: "command_execution",
+          commandInput: "powershell -Command '" + "a".repeat(350) + "; node empty-worktree.mjs'",
+          commandOutput: "已删除 26/26 个顶层条目\n目录壳保留：D:\\work\\t3-worktrees\\demo\n.worktree-placeholder",
+        },
+      ],
+    };
+  };
+  const ev = await threadEvidence("t-1527@e1", { items: 10, chars: 500, read });
+  assert.equal(ev.activity.length, 1);
+  assert.match(ev.activity[0].text, /^\$ powershell -Command/);
+  assert.match(ev.activity[0].text, /目录壳保留/);
+  assert.match(ev.activity[0].text, /\.worktree-placeholder/);
+});

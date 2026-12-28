@@ -1,7 +1,10 @@
-import { join } from "node:path";
+import { existsSync, readdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { runCalls } from "./patrol-batch.mjs";
+import { runCalls, watchAll } from "./patrol-batch.mjs";
 import { maintenancePrGate } from "./patrol-snapshot.mjs";
 import { requireReceipts, deviceRequestBlock, deviceCheckMessage, judgeBatches, judgeInput, mergeDecisions, packOf, reportOf, reviewLine, settleGuard } from "./patrol-round.mjs";
 
@@ -329,4 +332,49 @@ test("巡检看板同步：auto 写回、dry-run 只查、报告仅在有同步�
   assert.equal(paused.skipped, "PAUSE 存在");
   assert.match(reportOf(snap(), [], { issueSync: autoRes }), /### 看板同步[\s\S]*INT-2197（todo→done）/);
   assert.doesNotMatch(reportOf(snap(), [], { issueSync: { dryRun: false, synced: [], errors: [] } }), /### 看板同步/);
+});
+
+test("watchAll 遇到子代理缺少 watch_pull_request 时降级为 pending 交主线程补挂且不重复撞错", async () => {
+  const s = {
+    environments: [{
+      environmentId: "e1",
+      needsWatchThreads: [{ id: "t1", urls: ["https://fj/o/r/pulls/1", "https://fj/o/r/pulls/2"] }],
+    }],
+  };
+  let watchCalls = 0;
+  const callTool = async (name) => {
+    if (name === "list_thread_pull_requests") return { pullRequests: [{ url: "https://fj/o/r/pulls/1", state: "open" }, { url: "https://fj/o/r/pulls/2", state: "open" }] };
+    if (name === "watch_pull_request") {
+      watchCalls++;
+      throw new Error("watch_pull_request: Tool 'watch_pull_request' not found");
+    }
+    throw new Error(`unexpected ${name}`);
+  };
+  const watched = await watchAll(s, { callTool, managed: new Set(["e1/t1"]) });
+  assert.equal(watchCalls, 1, "识别工具不可用后不再重复调用剩余 URL");
+  assert.equal(watched.length, 2);
+  assert.ok(watched.every((w) => w.needsMainThread));
+  const pack = packOf(snap(), { dir: "/d", batches: [], watch: watched });
+  assert.deepEqual(pack.watch.failed, []);
+  assert.deepEqual(pack.watch.pending, [
+    { environmentId: "e1", threadId: "t1", url: "https://fj/o/r/pulls/1" },
+    { environmentId: "e1", threadId: "t1", url: "https://fj/o/r/pulls/2" },
+  ]);
+});
+
+test("start 缺少 MCP 会话时直接退出 2 且不残留空轮次目录；收尾指令要求实查设备锁", async () => {
+  const { cleanupMessage, issueCloseoutMessage, finishMessage } = await import("./patrol-round.mjs");
+  for (const msg of [cleanupMessage, issueCloseoutMessage, finishMessage]) {
+    assert.match(msg, /实际调用无参 device_list/);
+    assert.doesNotMatch(msg, /复用本线最后一次/);
+  }
+  const base = "/tmp/t3-patrol";
+  const before = existsSync(base) ? new Set(readdirSync(base)) : new Set();
+  const env = { ...process.env };
+  for (const k of ["T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_AUTHORIZATION", "T3_MCP_URL", "T3_MCP_BEARER_TOKEN", "BSTACK_OPENCODE_BRIDGE"]) delete env[k];
+  const script = join(dirname(fileURLToPath(import.meta.url)), "patrol-round.mjs");
+  const r = spawnSync(process.execPath, [script, "start"], { env, encoding: "utf8" });
+  assert.equal(r.status, 2);
+  const after = existsSync(base) ? readdirSync(base).filter((n) => !before.has(n)) : [];
+  assert.deepEqual(after, [], "缺会话退出 2 不应创建空轮次目录");
 });

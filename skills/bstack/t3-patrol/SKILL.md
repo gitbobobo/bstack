@@ -22,13 +22,14 @@ description: 巡检线程命名、故障与已收敛/已合并收尾，推进巡
 - **产出**：仅消息/监听/命名/交接/状态/派活与已获授权的[跨环境核单](references/handoff.md#跨环境核单)（排障/量资源/回收归目标）；技能与提示词只读，缺口记「建议改技能」。凭据进程内用只报认证结果；非 ASCII 请求体写 UTF-8 无 BOM 文件。
 
 ## 1. 开局
-Claude Code 先用当前线程的 Shell 运行脚本，核对退出码和回执。会话缺失按下文降级，不复用其他线程的授权。
+Claude Code 先用当前线程的 Shell 运行脚本，核对退出码和回执。会话缺失按「Shell 缺少 MCP 会话」走定时任务指定的辅助通道或只读降级，不读取/转存其他线程凭据，不向未指定线程借用授权。
 
-`node <P>/patrol-round.mjs start > /tmp/t3-patrol-pack.json`（缺 currentThreadId 补 `--self <id>`；退出码 2 表示 Shell 缺 MCP 会话，按下文兼容处理；派活启用时同步将各仓已关闭仍为 `todo`/`in_progress` 的 Fast Ship 问题置 `done`，`dry-run` 只查）。后续 review/run/finish 必传 `--dir "$DIR"`；`modelSelection` 仅用于实现、交接与恢复；warnings→「例行复核」（含「设备对照」走 [设备对照](references/snapshot.md#设备对照)），errors→「阻塞」，unreachable/带 error 跳过记一笔。
+`node <P>/patrol-round.mjs start > /tmp/t3-patrol-pack.json`（缺 currentThreadId 补 `--self <id>`；退出码 2 表示 Shell 缺 MCP 会话，按下文兼容处理；派活启用时同步将各仓已关闭仍为 `todo`/`in_progress` 的 Fast Ship 问题置 `done`，`dry-run` 只查）。若 `watch.pending` 非空（例如辅助子代理会话不提供 `watch_pull_request`），主线程直接用自身原生 `watch_pull_request`（传入 `environmentId`、`threadId`、`url`）逐条代挂并记入回报。后续 review/run/finish 必传 `--dir "$DIR"`；`modelSelection` 仅用于实现、交接与恢复；warnings→「例行复核」（含「设备对照」走 [设备对照](references/snapshot.md#设备对照)），errors→「阻塞」，unreachable/带 error 跳过记一笔。
 
 ### Shell 缺少 MCP 会话
 
-Shell 缺会话时，先用当前线程的原生 T3 工具 `t3_environment_links`、`t3_thread_list`、`t3_thread_read` 按 [快照](references/snapshot.md) 和 [研判](references/judge.md) 查证，保持上面的权限边界。按环境报告异常与漏查项。没有脚本快照、容量和状态校验时不直接执行写操作或派活，列出未执行步骤及缺少的 MCP 会话。不要读取或转存其他线程的凭据。
+- **已指定本机 Shell 辅助代理**（定时任务或用户已明确指定目标代理及模型）：主线程仍独立负责全部研判、补货、审批（`review`）、四环境容量核实、`finish` 与汇报；仅将需要 T3 MCP 会话的单步脚本命令（`start --self <巡检线程 id>`、`patrol-evidence`、主线程审批后的 `run --dir`、`--capacity-only --self <巡检线程 id>`、核实四环境容量后的 `dispatch-queue --patrol`）按阶段委托该指定辅助用其自身会话执行一次，返回退出码与文件路径（禁止辅助改决策、自行重试、再派人或转交凭据）。该分阶段委托属于本次已授权巡检的执行通道，**不视为跨线程复用授权**；指定辅助收到巡检主线程的单步脚本委托后，确认命令限定在上述阶段且无凭据转交即可直接执行，勿以「跨线程复用授权」拒签。
+- **未指定辅助或辅助不可用**：用当前线程的原生 T3 工具 `t3_environment_links`、`t3_thread_list`、`t3_thread_read` 按 [快照](references/snapshot.md) 和 [研判](references/judge.md) 只读取证，保持上面的权限边界并按环境报告异常与漏查项。没有脚本快照、容量和状态校验时不直接执行写操作或派活，列出未执行步骤及缺少的 MCP 会话。不要读取或转存其他线程的凭据。
 
 ## 2. 主代理研判
 

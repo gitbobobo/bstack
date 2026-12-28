@@ -23,21 +23,68 @@ export function fullRoundOf(lastRound, { fullEveryHours }, now = Date.now()) {
   return { full: false, since: lastRound.snapshotAt };
 }
 
+// T3 Code 新版 t3_thread_read(view:"activity") 的 command_execution 使用 commandInput/commandOutput（不含 text）；
+// 统一抽取命令输入与完整文本并兼容旧版 "$ <cmd>\n<out>" 的 text 格式。
+export function commandInputOf(item) {
+  if (!item) return "";
+  if (typeof item.commandInput === "string" && item.commandInput.trim()) return item.commandInput.trim();
+  if (typeof item.text === "string" && item.text.trim()) return item.text.replace(/^\$ /, "").split("\n")[0].trim();
+  if (typeof item.commandDescription === "string" && item.commandDescription.trim()) return item.commandDescription.trim();
+  return "";
+}
+
+const clipPart = (s, n) => {
+  const t = String(s ?? "").trim();
+  return t.length > n ? `${t.slice(0, n)}…[截断，共 ${t.length} 字]` : t;
+};
+
+const clipOutput = (s, n) => {
+  const t = String(s ?? "").trim();
+  if (t.length <= n) return t;
+  if (n < 80) return clipPart(t, n);
+  const head = Math.floor(n * 0.35);
+  const tail = n - head;
+  return `${t.slice(0, head)}…[中间省略 ${t.length - n} 字]…${t.slice(-tail)}`;
+};
+
+export function commandTextOf(item, limit = null) {
+  if (!item) return "";
+  if (item.type === "command_execution" && (item.commandInput != null || item.commandOutput != null || item.commandDescription != null)) {
+    const input = String(item.commandInput ?? "").trim() || String(item.commandDescription ?? "").trim();
+    const output = String(item.commandOutput ?? "").trim();
+    const full = [input ? `$ ${input}` : "", output].filter(Boolean).join("\n");
+    if (!full) return String(item.text ?? "");
+    if (!limit || full.length <= limit) return full;
+    if (input && output) {
+      const inBudget = Math.max(80, Math.floor(limit * 0.4));
+      const outBudget = Math.max(80, limit - inBudget);
+      return `$ ${clipPart(input, inBudget)}\n${clipOutput(output, outBudget)}`;
+    }
+    return input ? `$ ${clipPart(input, limit)}` : clipOutput(output, limit);
+  }
+  const text = String(item.text ?? "");
+  return limit ? clipPart(text, limit) : text;
+}
+
 // 只凭明确的 POSIX `nohup … &` 启动加工具超时判 bgKills；cmd 的 `&` 是顺序分隔符。
 // 缺少 shell 元数据时保守识别，其余后台/存活问题交给持续停驻超时分支核验。
-// items 是 activity 条目，text 形如 "$ <命令>\n<输出>"；屏蔽引号与转义里的字面量。
+// items 是 activity 条目，兼容 commandInput/commandOutput 与旧版 text（形如 "$ <命令>\n<输出>"）；屏蔽引号与转义里的字面量。
 const BG_LAUNCH = /(?<![&>|])&(?![&>])/;
 const NOHUP = /(?:^|[;&|])\s*(?:\/\S*\/)?nohup\s/;
 const shellCode = (cmd) => cmd.replace(/'[^']*'|"(?:\\.|[^"\\])*"|\\./g, " ");
 export function bgKillsOf(items) {
   const hits = (items ?? []).filter((i) => {
     if (i.type !== "command_execution") return false;
-    const [cmd, ...out] = String(i.text ?? "").replace(/^\$ /, "").split("\n");
+    const hasStruct = i.commandInput != null || i.commandOutput != null;
+    const cmd = hasStruct ? String(i.commandInput ?? "") : String(i.text ?? "").replace(/^\$ /, "").split("\n")[0];
+    const out = hasStruct ? String(i.commandOutput ?? "") : String(i.text ?? "").split("\n").slice(1).join("\n");
     const code = shellCode(cmd);
-    return NOHUP.test(code) && BG_LAUNCH.test(code) && /timed out/i.test(out.join("\n"));
+    return NOHUP.test(code) && BG_LAUNCH.test(code) && /timed out/i.test(out);
   });
   if (!hits.length) return null;
-  return { count: hits.length, lastAt: hits.at(-1).updatedAt ?? null, sample: String(hits.at(-1).text).split("\n")[0].slice(0, 200) };
+  const last = hits.at(-1);
+  const sample = (last.text != null ? String(last.text).split("\n")[0] : commandInputOf(last)).slice(0, 200);
+  return { count: hits.length, lastAt: last.updatedAt ?? null, sample };
 }
 
 // 线程停在资源不足时按约定留下的标记（t3-orchestrator「资源不足时」）：最后一条消息首行以它开头。

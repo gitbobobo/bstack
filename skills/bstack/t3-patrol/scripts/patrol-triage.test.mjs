@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bgKillsOf, fullRoundOf, triageOf } from "./patrol-triage.mjs";
+import { bgKillsOf, commandInputOf, commandTextOf, fullRoundOf, triageOf } from "./patrol-triage.mjs";
 
 const NOW = Date.parse("2026-11-08T12:00:00Z");
 const ago = (min) => new Date(NOW - min * 60000).toISOString();
@@ -125,6 +125,24 @@ test("cmd 顺序分隔、PowerShell 启动及字面量 & 不构成 POSIX 后台�
     'nohup node gate.mjs \\&',
   ]) assert.equal(bgKillsOf([cmd(line)]), null, line);
   assert.equal(bgKillsOf([cmd('/usr/bin/nohup node gate.mjs > gate.log 2>&1 &')]).count, 1);
+  // 兼容新版 t3_thread_read 的 commandInput / commandOutput 字段
+  const structKill = bgKillsOf([
+    { type: "command_execution", commandInput: "cd /w && nohup pnpm pr-check > /tmp/g.log 2>&1 &", commandOutput: "Command timed out after 300s", updatedAt: ago(3) },
+  ]);
+  assert.equal(structKill.count, 1);
+  assert.match(structKill.sample, /pr-check/);
+});
+
+test("command_execution 抽取：支持新版 commandInput/commandOutput 并兼顾输入与输出预算", () => {
+  const longCmd = "powershell -Command '" + "x".repeat(400) + "; node empty-worktree.mjs'";
+  const out = "已删除 26/26 个顶层条目\n目录壳保留：D:\\t3\\worktrees\\demo\nDeleted branch t3code/fix\n.worktree-placeholder";
+  const item = { type: "command_execution", commandInput: longCmd, commandOutput: out };
+  assert.equal(commandInputOf(item), longCmd);
+  const clipped = commandTextOf(item, 500);
+  assert.match(clipped, /^\$ powershell -Command/);
+  assert.match(clipped, /目录壳保留/);
+  assert.match(clipped, /\.worktree-placeholder/);
+  assert.equal(commandInputOf({ type: "command_execution", commandDescription: "Run cargo test" }), "Run cargo test");
 });
 
 test("后台进程随超时被杀：上一轮以来出现过就叫醒，在跑与停着都算", () => {

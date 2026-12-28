@@ -70,6 +70,11 @@ export function packOf(snap, { dir, batches, watch = [], dispatch, issueSync = n
     }),
   }));
   const failedWatch = watch.filter((w) => w.error);
+  const pendingWatch = watch.filter((w) => w.needsMainThread).map((w) => ({
+    ...(w.environmentId ? { environmentId: w.environmentId } : {}),
+    threadId: w.threadId,
+    url: w.url,
+  }));
   const warnings = [...(snap.config?.warnings ?? []), ...(snap.environmentsFile?.warnings ?? [])];
   const ef = snap.environmentsFile ?? {};
   if (ef.unlisted?.length || ef.missing?.length) warnings.push(`environments.json 与本轮环境不一致：unlisted ${ef.unlisted?.length ?? 0}，missing ${ef.missing?.length ?? 0}，按 snapshot.md「设备对照」重认`);
@@ -80,7 +85,12 @@ export function packOf(snap, { dir, batches, watch = [], dispatch, issueSync = n
     ...([...(snap.config?.errors ?? []), ...(ef.errors ?? [])].length ? { errors: [...(snap.config?.errors ?? []), ...(ef.errors ?? [])] } : {}),
     unreachable: (snap.unreachable ?? []).map((u) => u.alias ?? u.label),
     environments: envs,
-    watch: { added: watch.filter((w) => w.result).length, skipped: watch.filter((w) => w.skipped).length, failed: failedWatch.map((w) => `${w.url}：${w.error}`) },
+    watch: {
+      added: watch.filter((w) => w.result).length,
+      skipped: watch.filter((w) => w.skipped).length,
+      failed: failedWatch.map((w) => `${w.url}：${w.error}`),
+      ...(pendingWatch.length ? { pending: pendingWatch } : {}),
+    },
     ...(issueSync && (issueSync.synced?.length || issueSync.errors?.length) ? { issueSync } : {}),
     judge: batches.map((b, i) => ({ file: join(dir, `judge-${i + 1}.json`), out: join(dir, `judge-${i + 1}.out.json`), env: b.alias, items: b.items.length })),
     handoffs: (snap.pendingHandoffs ?? []).map((h) => ({ source: h.sourceLink, target: h.targetEnvironmentId ?? (h.candidates ?? []).map((c) => c.label ?? c.targetEnvironmentId).join("/"), blocker: h.blocker, launched: h.launchedThreadLink ?? null })),
@@ -90,7 +100,7 @@ export function packOf(snap, { dir, batches, watch = [], dispatch, issueSync = n
 
 export const recoveryMessage = "【巡检恢复】请在原工作区核对已有工作，恢复到故障前的中断点，保留排队中的用户指令。本次维护只核验恢复情况。";
 const deviceQuery = "调用无参 device_list，若有 open 则逐个按 hostId/deviceId 执行 device_close（Simlock/EAS 传 shutdown:true）并复查。Code Mode 每次查询单独执行 `const r = await tools['<实际 T3 工具名>'].device_list({}); return {open:r.open,hostStatuses:r.hostStatuses}`。回报 open 与失败项。";
-const deviceStep = "复用本线最后一次无参 device_list 的 open=[] 回执（之后无新开或在途操作）；否则" + deviceQuery;
+const deviceStep = "本次请实际" + deviceQuery;
 export const deviceCheckMessage = "【巡检】收结前核查设备锁：巡检未读到有效回执，本次请实际" + deviceQuery + "只核设备，不等确认。";
 const cleanupStep = "若仍绑定未留壳的链接树，核实工作区干净、改动已合入且无他用后，按 `$git-prefs` 在当前树根运行 `empty-worktree.mjs` 留壳并删本地分支。";
 export const cleanupMessage = "【巡检】收结前回收当前工作树：" + cleanupStep + deviceStep + "只处理以上事项，不等确认。";
@@ -496,14 +506,14 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
     return i >= 0 ? args[i + 1] : undefined;
   };
   const explicitDir = opt("dir");
+  if (cmd === "start" && !hasSession()) {
+    console.error(NO_SESSION);
+    process.exit(2);
+  }
   const dir = resolveDir(cmd, explicitDir);
   const decisionsFile = join(dir, "decisions.json");
   try {
     if (cmd === "start") {
-      if (!hasSession()) {
-        console.error(NO_SESSION);
-        process.exit(2);
-      }
       await connect("t3-patrol-round");
       let self = opt("self");
       if (!self) {

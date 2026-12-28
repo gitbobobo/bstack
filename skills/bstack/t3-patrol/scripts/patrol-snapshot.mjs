@@ -18,7 +18,7 @@ import { call, connect, hasSession, NO_SESSION, pool } from "./t3-mcp.mjs";
 import { configure as configurePr, prLiveOf } from "./pr-live.mjs";
 import { uncheckedOwner, latestHandoffOwners, loadState, managedThreadsOf, threadKey } from "./patrol-state.mjs";
 import { inspectMaintenance } from "./patrol-maintenance.mjs";
-import { bgKillsOf, fullRoundOf, triageOf, WAIT_MARK } from "./patrol-triage.mjs";
+import { bgKillsOf, commandInputOf, commandTextOf, fullRoundOf, triageOf, WAIT_MARK } from "./patrol-triage.mjs";
 
 const LIVE = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 
@@ -184,7 +184,9 @@ async function activityOf(environmentId, t, ctx, now) {
   const out = bgKills ? { bgKills } : {};
   if (!LIVE.has(t.status)) return out;
   const calls = r.items.filter((i) => i.type === "command_execution" || i.type === "dynamic_tool").slice(-30);
-  const norm = (i) => String(i.text ?? i.title ?? "").replace(/\s+/g, " ").slice(0, 120);
+  const norm = (i) => String(
+    i.type === "command_execution" ? (commandInputOf(i) || i.text || i.title || "") : (i.text ?? i.title ?? ""),
+  ).replace(/\s+/g, " ").slice(0, 120);
   const runId = r.thread?.activeRunId ?? null;
   const run = (r.recentRuns ?? []).find((x) => x.runId === runId);
   // 仅当读到尾部且无截断时计算实质活动时间；排除用户消息、排队回执、历史 run 与单独 reasoning。
@@ -369,7 +371,7 @@ async function handoffTargetOf(h, reachableIds, localEnvId) {
     const nonReason = (r.items ?? []).filter((i) => i.type !== "reasoning");
     const hasWorkActivity = nonReason.some(
       (i) => i.type === "file_change"
-        || (i.type === "command_execution" && !TRIVIAL_CMD_RE.test(String(i.text ?? "").trim()))
+        || (i.type === "command_execution" && (() => { const cmd = commandInputOf(i); return Boolean(cmd) && !TRIVIAL_CMD_RE.test(cmd); })())
         || (i.type === "dynamic_tool" && !TRIVIAL_TOOL_RE.test(String(i.title ?? "").trim())),
     );
     const lastActivityAt = Math.max(0, ...nonReason.filter((i) => i.type !== "user_message").map((i) => Date.parse(i.updatedAt) || 0)) || null;
@@ -383,7 +385,7 @@ async function handoffTargetOf(h, reachableIds, localEnvId) {
       queuedSince: latestRun?.requestedAt ?? null,
       lastActivityAt: lastActivityAt ? new Date(lastActivityAt).toISOString() : null,
       hasWorkActivity,
-      tail: nonReason.slice(-8).map((i) => ({ pos: i.position, at: i.updatedAt?.slice(0, 19), type: i.type, ...(i.title ? { title: i.title } : {}), text: clip(i.text, 350) })),
+      tail: nonReason.slice(-8).map((i) => ({ pos: i.position, at: i.updatedAt?.slice(0, 19), type: i.type, ...(i.title ? { title: i.title } : {}), text: i.type === "command_execution" ? commandTextOf(i, 350) : clip(i.text, 350) })),
     };
   } catch (e) {
     return { threadId: targetThreadId, environmentId: targetEnvId, error: String(e.message ?? e) };

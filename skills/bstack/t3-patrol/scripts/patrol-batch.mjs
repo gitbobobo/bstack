@@ -24,33 +24,45 @@ export function brief(v) {
   return Object.keys(out).length ? out : JSON.stringify(v).slice(0, 300);
 }
 
-export async function watchAll(snap) {
-  const managed = managedKeys();
+const WATCH_UNAVAILABLE = /Tool ['"]?watch_pull_request['"]? not found|unknown tool.*watch_pull_request|watch_pull_request.*not found/i;
+
+export async function watchAll(snap, { callTool = call, managed = managedKeys() } = {}) {
   const tasks = [];
   for (const env of snap.environments ?? []) {
     for (const t of env.needsWatchThreads ?? []) {
       if (managed.has(threadKey(env.environmentId, t.id))) tasks.push({ env, t });
     }
   }
+  let unavailableReason = null;
   const perThread = await pool(tasks, 4, async ({ env, t }) => {
     const scope = { environmentId: env.environmentId, threadId: t.id };
     const out = [];
-    const before = await call("list_thread_pull_requests", scope).catch(() => null);
+    const before = await callTool("list_thread_pull_requests", scope).catch(() => null);
     for (const url of t.urls ?? []) {
       const pr = before?.pullRequests?.find((p) => p.url === url);
       if (pr && pr.state !== "open") {
         out.push({ ...scope, url, skipped: `PR 已 ${pr.state}` });
         continue;
       }
+      if (unavailableReason) {
+        out.push({ ...scope, url, needsMainThread: true, reason: unavailableReason });
+        continue;
+      }
       try {
-        out.push({ ...scope, url, result: brief(await call("watch_pull_request", { ...scope, url })) });
+        out.push({ ...scope, url, result: brief(await callTool("watch_pull_request", { ...scope, url })) });
       } catch (e) {
-        out.push({ ...scope, url, error: String(e.message ?? e) });
+        const msg = String(e.message ?? e);
+        if (WATCH_UNAVAILABLE.test(msg)) {
+          unavailableReason = msg;
+          out.push({ ...scope, url, needsMainThread: true, reason: msg });
+        } else {
+          out.push({ ...scope, url, error: msg });
+        }
       }
     }
-    if (out.some((x) => !x.skipped)) {
-      const after = await call("list_thread_pull_requests", scope).catch(() => null);
-      for (const w of out.filter((x) => !x.skipped)) w.watching = after?.pullRequests?.find((p) => p.url === w.url)?.watching ?? null;
+    if (out.some((x) => !x.skipped && !x.needsMainThread)) {
+      const after = await callTool("list_thread_pull_requests", scope).catch(() => null);
+      for (const w of out.filter((x) => !x.skipped && !x.needsMainThread)) w.watching = after?.pullRequests?.find((p) => p.url === w.url)?.watching ?? null;
     }
     return out;
   });
