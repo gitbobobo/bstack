@@ -122,6 +122,18 @@ test("远端长清单只续读最新一条；旧空回执不能掩盖新回执�
   const ok = await deviceCheckOf("t", "remote", { tailItems, read });
   assert.equal(ok.verified, true);
   assert.match(ok.evidenceRef, /pos 2/);
+  // 远端活动可省略 title，末页也会省略 textTruncated 和 nextTextOffset。
+  const { title: _title, textTruncated, nextTextOffset, ...base } = item;
+  const first = { ...base, textTruncated, nextTextOffset };
+  const last = { ...base, text: text.slice(4000) };
+  const check = (head, page) => deviceCheckOf("t", "remote", {
+    tailItems: [old, head], read: async () => ({ items: [page] }),
+  });
+  assert.equal((await check(item, last)).verified, true);
+  assert.match((await check(first, last)).evidenceRef, /pos 2/);
+  for (const page of [{ ...last, nextTextOffset: text.length }, { ...last, text: last.text.slice(0, -1) }]) {
+    assert.equal((await check(first, page)).verified, false);
+  }
   for (const fail of [async () => { throw Error("offline"); }, async () => ({ items: [{ ...item, itemId: "other", text: text.slice(4000), textTruncated: false }] })]) {
     const result = await deviceCheckOf("t", "remote", { tailItems, read: fail });
     assert.equal(result.verified, false);

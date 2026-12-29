@@ -154,7 +154,11 @@ export function deviceToolName(name) {
 }
 
 function deviceEvent(p, item = {}) {
-  const toolName = p?.toolName ?? p?.name ?? item.title ?? "";
+  // 无标题的截断回执只从顶层首字段识别调用，结果仍须补全后解析。
+  const prefixName = !p && item.textTruncated
+    ? /^\s*\{\s*"toolName"\s*:\s*"([^"]+)"/.exec(item.text)?.[1]
+    : undefined;
+  const toolName = p?.toolName ?? p?.name ?? item.title ?? prefixName ?? "";
   const action = deviceToolName(toolName);
   if (action) return { toolName: action, input: p?.input, output: p?.output };
   if (!/(?:^|__)execute$/.test(toolName) && !(item.textTruncated && !p && /"toolName"\s*:\s*"execute"/.test(item.text))) return null;
@@ -312,7 +316,12 @@ async function completeList(item, scope, read) {
     if (part?.itemId !== item.itemId || part.updatedAt !== item.updatedAt || part.sourceThreadId !== item.sourceThreadId || !part.text) return item;
     text += part.text;
   }
-  return part.textTruncated === false ? { ...item, text, textTruncated: false } : item;
+  // T3 末页可省略截断标记，此时不能还有续读偏移。
+  const complete = part.textTruncated === false || (part.textTruncated === undefined && part.nextTextOffset == null);
+  if (!complete) return item;
+  // 拼接失败时保留原始截断事件，避免回退采信更早的空清单。
+  try { JSON.parse(text); } catch { return item; }
+  return { ...item, text, textTruncated: false };
 }
 
 export async function deviceCheckOf(threadId, environmentId, { localEnvironmentId = null, tailItems = null, readToTail = true, dbPath, read = call } = {}) {
