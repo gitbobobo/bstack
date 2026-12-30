@@ -23,11 +23,13 @@ Claude Code 先用当前线程的 Shell 运行脚本，核对退出码和回执�
 
 `node <P>/patrol-round.mjs review --dir "$DIR" <已产出 out…>`，核对 `$DIR/decisions.json` 与待发全文。可直接修改并留理由。补查发现的漏项按同一格式和权限纳入审批。时限内优先补齐缺失决策，超时列出断点。
 
-- 核目标归属和授权。按[维护授权](judge.md#仅维护线程)查迟到审查时间、基线归因和交回证据。越权动作移除，确需用户决定的写 `needsUser`。
+- 核目标归属和授权。仅维护线程按[维护授权](judge.md#仅维护线程)查迟到审查时间、基线归因和交回证据。越权动作移除，确需用户决定的写 `needsUser`。
 - 合看快照和本轮新增、更新的交接，按[目标端前序](handoff.md#目标端前序)逐端核依赖，未就绪写 `launch.waitFor`。无序多端由出队按空位决定。纳管线缺交接提示词请来源补齐。
 - 结案前读完整收尾，按[结案门槛](handoff.md#结案门槛)核来源问题、工作树留壳和设备锁。缺证先补读，`issueReview` 或远端缺证按[跨环境核单](handoff.md#跨环境核单)回写依据。确有未做项才发指令，同一目标合成一条。
 
 ## 4. 执行
+
+`pr-closeout` 的缺监听由主代理在审批后处理。仅对 `prEvidence` 已核实、仍需等待事件的本线 PR，回读 `list_thread_pull_requests` 确认仍直接关联、open 且未监听，按 `needsWatchUrls` 中对应 URL 调用原生 `watch_pull_request`，回读监听状态并记入回报。
 
 `node <P>/patrol-round.mjs run --dir "$DIR"`（工具超时给 300 秒）。settle 仅走 run。设备核验被拦先用原回执重判，证齐本轮改 settle。其他失败查[恢复](recovery.md)。
 

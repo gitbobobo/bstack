@@ -271,7 +271,7 @@ test("维护恢复与已合并结案在写入前复核状态未变化", async ()
   s.environments[0].maintenance = [item, mergedItem];
   const d = { environmentId: "e1", threadId: "u", calls: [{ tool: "t3_thread_interrupt" }] };
   const thread = { status: "running", activeRunId: "active", latestRunId: "active" };
-  const items = [{ type: "command_execution", updatedAt: new Date(at).toISOString() }, { type: "user_message", updatedAt: new Date().toISOString() }];
+  const items = [{ type: "command_execution", updatedAt: new Date(at).toISOString() }, { type: "reasoning", updatedAt: new Date().toISOString() }, { type: "user_message", updatedAt: new Date().toISOString() }];
   let queue = [{ queuedRunId: "receipt" }];
   const read = async (name, a) => {
     if (name === "t3_queue") return { items: queue };
@@ -415,4 +415,36 @@ test("复查按开局算，失败立即到期，改名可结束旧约定，漏�
   assert.deepEqual(state.threads["e/x"].receipts, ["离线"]);
   recordRoundProgress(state, { ...snap, generatedAt: new Date(now).toISOString() }, [{ ...d, action: "rename" }], now + 1);
   assert.equal(state.threads["e/x"].recheckAt, undefined);
+});
+
+test("手建线程启动时不挂监听，核实本线 PR 后才可推进，解绑后恢复维护限制", async () => {
+  const { validateMaintenance } = await import("./patrol-round.mjs");
+  const target = { environmentId: "e1", threadId: "user-pr" };
+  const url = "https://fj/o/r/pulls/1";
+  const env = { environmentId: "e1", candidates: [{ id: target.threadId, scope: "pr-closeout" }], needsWatchThreads: [{ id: target.threadId, urls: [url] }] };
+  const s = { environments: [env] };
+  const send = (prEvidence) => validateMaintenance(s, [{ ...target, prEvidence, action: "send", calls: [{ tool: "t3_thread_send", args: { ...target, mode: "auto", message: "【巡检】请解决冲突并复审" } }] }], new Set());
+  assert.deepEqual(await watchAll(s, { managed: new Set(), callTool: () => assert.fail("核实前禁止代挂") }), []);
+  const rename = () => validateMaintenance(s, [{ ...target, action: "rename", calls: [{ tool: "t3_thread_update", args: { ...target, action: "rename", title: "#1 修复" } }] }], new Set());
+  assert.throws(rename, /maintenance/);
+  env.needsRenameThreads = [{ id: target.threadId }];
+  rename();
+  assert.throws(() => send(), /maintenance/);
+  send(url);
+  env.candidates = [];
+  assert.throws(() => send(url), /maintenance/);
+});
+
+test("未确认 PR 归属时，维护恢复仍要复核故障 run", async () => {
+  const { refreshRecovery, recoveryMessage, validateMaintenance } = await import("./patrol-round.mjs");
+  const target = { environmentId: "e1", threadId: "u" };
+  const candidate = { id: "u", scope: "pr-closeout", status: "failed", fault: "failed", faultRunId: "r1" };
+  const s = { config: { thresholds: {} }, environments: [{ environmentId: "e1", candidates: [candidate] }] };
+  const input = judgeInput(s, { environmentId: "e1", items: [{ ...candidate, kind: "hot" }] });
+  assert.equal(input.maintenanceRecoveryMessage, recoveryMessage);
+  const d = { ...target, action: "send", recoveryEvidence: "r1 运行失败，未暂停", calls: [{ tool: "t3_thread_send", args: { ...target, mode: "auto", message: recoveryMessage } }] };
+  validateMaintenance(s, [d], new Set());
+  const read = (latestRunId) => async () => ({ thread: { status: "failed", latestRunId } });
+  await refreshRecovery(s, d, read("r1"));
+  await assert.rejects(refreshRecovery(s, d, read("r2")), /证据已变化/);
 });

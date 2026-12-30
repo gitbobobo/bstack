@@ -24,6 +24,7 @@ import { inspectMaintenance } from "./patrol-maintenance.mjs";
 import { PATROL_MODEL } from "./patrol-config.mjs";
 import { deviceCheckLocal, deviceToolName, prEvidence, threadEvidence } from "./patrol-evidence.mjs";
 import { runSnapshot } from "./patrol-snapshot.mjs";
+import { prGateFailed } from "./patrol-triage.mjs";
 import { commitRound, loadState, managedKeys, putHandoff, recordDecisions, resolveHandoff, saveState, threadKey } from "./patrol-state.mjs";
 
 const SCRIPTS = dirname(fileURLToPath(import.meta.url));
@@ -167,7 +168,7 @@ async function prefetchJudge(snap, batches) {
       for (const h of it.prHealth ?? []) {
         const tag = h.repo ? `${h.repo}${h.pr}` : null;
         if (!tag || !it.openPrUrls[tag]) continue;
-        const hasFail = (h.failChecks ?? []).length > 0;
+        const hasFail = prGateFailed(h);
         const overduePending = (h.checks ?? []).some((c) => c.state === "pending" && Date.parse(c.at ?? "") && Date.now() - Date.parse(c.at) >= (snap.config?.thresholds?.reviewWaitMinutes ?? 30) * 60000);
         if (stalePrs.has(tag) || hasFail || overduePending || it.needsConvergenceAudit) needPrs.push(`${tag}@${it.openPrUrls[tag]}`);
       }
@@ -202,7 +203,7 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
     environment: { alias: batch.alias, environmentId: batch.environmentId },
     context: contextOf(snap),
     items, out,
-    ...(batch.items.some((i) => i.kind === "maintenance") ? { maintenanceRecoveryMessage: recoveryMessage } : {}),
+    ...(batch.items.some((i) => i.kind === "maintenance" || (i.scope === "pr-closeout" && i.fault)) ? { maintenanceRecoveryMessage: recoveryMessage } : {}),
     ...(batch.items.some(isSettleCandidate) ? { maintenanceDeviceCheckMessage: deviceCheckMessage, maintenanceCleanupMessage: cleanupMessage, maintenanceIssueCloseoutMessage: issueCloseoutMessage } : {}),
     ...(batch.items.some((i) => i.lateReview) ? { maintenanceReviewMessage: reviewMessage } : {}),
     ...(batch.items.some((i) => i.openPrIdle || i.baselineReview || i.kind === "hot") ? { maintenanceFinishMessage: finishMessage } : {}),
@@ -216,10 +217,18 @@ export function judgeInput(snap, batch, { out, prefetched = null } = {}) {
 const closeoutMessages = new Set([deviceCheckMessage, cleanupMessage, issueCloseoutMessage, reviewMessage, finishMessage]);
 const isAllowedSendArgs = (args) => !Object.keys(args ?? {}).some((k) => !["threadId", "environmentId", "mode", "message"].includes(k));
 
-export function validateMaintenance(snap, decisions, managed = managedKeys()) {
+export function validateMaintenance(snap, decisions, persistent = managedKeys()) {
+  const managed = new Set(persistent);
+  const confirmed = new Set(decisions.filter((d) => hasRef(d.prEvidence)).map((d) => threadKey(d.environmentId, d.threadId)));
   const sentCloseouts = new Set();
   const restricted = new Map();
   for (const env of snap.environments ?? []) {
+    for (const t of env.candidates ?? []) {
+      const key = threadKey(env.environmentId, t.id);
+      if (t.scope !== "pr-closeout" || persistent.has(key)) continue;
+      if (confirmed.has(key)) managed.add(key);
+      else restricted.set(key, { ...t, needsRename: t.needsRename || env.needsRenameThreads?.some((r) => r.id === t.id) });
+    }
     for (const item of [...(env.patrolExcluded ?? []), ...(env.maintenance ?? [])]) {
       restricted.set(threadKey(env.environmentId, item.id), item);
     }
@@ -276,7 +285,9 @@ export function deviceRequestBlock(ev) {
 }
 
 export async function refreshRecovery(snap, d, read = call) {
-  const item = snap.environments.find((e) => e.environmentId === d.environmentId)?.maintenance?.find((m) => m.id === d.threadId);
+  const env = snap.environments.find((e) => e.environmentId === d.environmentId);
+  const item = env?.maintenance?.find((m) => m.id === d.threadId) ??
+    (!hasRef(d.prEvidence) && env?.candidates?.find((t) => t.scope === "pr-closeout" && t.id === d.threadId));
   const pendingCalls = (d.calls ?? []).filter((c, i) => !d.results?.[i] && c.tool !== "t3_thread_update");
   if (!item || !pendingCalls.length) return;
   const scope = { environmentId: d.environmentId };
@@ -311,6 +322,7 @@ export const reviewLine = (d) => [
     ...(d.calls ?? []).map((c) => `${c.tool}${c.args?.title ? `「${c.args.title}」` : ""}`),
     d.handoff ? `交接：→${d.handoff.targetEnvironmentId ?? (d.handoff.candidates?.map((c) => c.label ?? c.targetEnvironmentId).join("/") || "待定")}${d.handoff.launch ? ` 建线「${d.handoff.launch.title ?? ""}」` : d.handoff.candidates?.length ? ` 候选 ${d.handoff.candidates.length} 台` : ""}${d.handoff.needsUser ? "（待确认）" : ""}` : "",
     d.handoffResolve ? `销账：${d.handoffResolve.outcome}` : "",
+    d.prEvidence ? "本线 PR 依据：" + d.prEvidence : "",
     d.reviewEvidence ? "迟到审查：" + d.reviewEvidence : "",
     d.baselineEvidence ? "基线依据：" + d.baselineEvidence : "",
     d.followUp ? "待验证：" + d.followUp : "",

@@ -8,7 +8,7 @@ export async function inspectMaintenance(t, scope, thresholds, now, read = call)
   try {
     const r = await read("t3_thread_read", { ...target, view: "activity", afterPosition: Math.max(0, (t.itemCount ?? 0) - 50), limit: 100, maxCharsPerItem: 1 });
     const runId = r.thread?.activeRunId;
-    const activity = (r.items ?? []).filter((i) => i.type !== "user_message" && (!runId || !i.runId || i.runId === runId));
+    const activity = (r.items ?? []).filter((i) => i.type !== "user_message" && i.type !== "reasoning" && (!runId || !i.runId || i.runId === runId));
     const run = r.recentRuns?.find((x) => x.runId === runId);
     const lastActivityAt = Math.max(Date.parse(run?.startedAt) || 0, ...activity.map((i) => Date.parse(i.updatedAt) || 0));
     if (r.hasMore || r.thread?.status !== "running" || !lastActivityAt || now - lastActivityAt < thresholds.silenceMinutes * 60000) return {};

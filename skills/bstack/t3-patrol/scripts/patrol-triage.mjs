@@ -92,7 +92,12 @@ export const WAIT_MARK = "【等待资源】";
 
 // c 是快照候选（含 prHealth 判定字段、waitingResources）；since 是上一轮快照时间（全量时为 null）；
 // deviceFreed 表示这台设备的占用比上一轮少了（有线程结束，资源可能已释放）。
-const PERSISTENT = /^(?:未结 PR 停驻超时|PR 已合并未收结|消息沉默|久审|待交接未销账|待交接排队建线|待交接等待接手|待交接等用户决定)$|久未出结论$|HEAD 无审查与检查$/;
+export function prGateFailed(h) {
+  return /^(Conflicting|DIRTY)$/i.test(h.mergeable) || Boolean(h.failChecks?.length) ||
+    h.checks?.some((ck) => ck.state === "failure") || /^(REQUEST_CHANGES|CHANGES_REQUESTED)$/i.test(h.headReview?.state ?? "");
+}
+
+const PERSISTENT = /^(?:待核监听|PR 门禁未通过|未结 PR 停驻超时|PR 已合并未收结|消息沉默|久审|待交接未销账|待交接排队建线|待交接等待接手|待交接等用户决定)$|久未出结论$|HEAD 无审查与检查$/;
 
 function handoffReasonsOf(c, { thresholds, now, hold }) {
   const h = c.pendingHandoff;
@@ -130,6 +135,7 @@ export function triageOf(c, { since, thresholds, now = Date.now(), deviceFreed =
   if (s === null) reasons.push("全量");
   // 交接按目标状态与是否已写 launch 精细分诊：就绪待建线/等待中可受 recheckAt 压制，目标进展/异常/目标池空出立即叫醒。
   if (c.pendingHandoff) reasons.push(...handoffReasonsOf(c, { thresholds, now, hold }));
+  if (c.scope === "pr-closeout" && c.needsWatch) reasons.push("待核监听");
   if (c.incomplete || c.error) reasons.push("取证失败");
   if (c.fault === "stalled-queued") reasons.push("运行久无活动且有排队回执");
   if (FAILED.has(c.status)) reasons.push("失败");
@@ -155,6 +161,7 @@ export function triageOf(c, { since, thresholds, now = Date.now(), deviceFreed =
     // 候选只含未 settle 线程：PR 全部合并后线程仍在，就是收尾、交接或 settle 漏了一步。
     if (!hasOpenPr && !c.pendingHandoff && (c.prs ?? []).some((p) => /:merged\b/.test(p))) reasons.push("PR 已合并未收结");
     for (const h of c.prHealth ?? []) {
+      if (prGateFailed(h)) reasons.push("PR 门禁未通过");
       if (after(h.latestAt) || after(h.headAt)) reasons.push(`${h.pr} 有新事件`);
       // 结论可能是 HEAD 上的 review，也可能是检查状态（审查服务常写成提交状态）。
       for (const ck of (h.checks ?? []).filter((x) => x.state === "pending")) {

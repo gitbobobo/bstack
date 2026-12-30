@@ -210,19 +210,11 @@ async function activityOf(environmentId, t, ctx, now) {
   return {
     ...out,
     ...(lastActivityAt !== null ? { lastActivityAt } : {}),
-    ...(fault ? { fault, queuedRunId } : {}),
+    ...(fault ? { fault, faultRunId: runId, queuedRunId } : {}),
     recentToolCalls: calls.length,
     distinctRecentCommands: new Set(calls.map(norm)).size,
     sampleCommand: calls.length ? clip(norm(calls.at(-1)), 160) : null,
   };
-}
-
-// 监听体检：open PR 却不再监听的，事件到了也不会唤醒它。线程收轮时 unwatch 是常态，
-// 靠人眼在摘要里交叉判定会漏（PR #687 就是这么漏的），所以显式算成字段；
-// 正在跑的也算（代挂不改变线程状态，提前挂上避免它收轮后掉进没人唤醒的窗口）。
-function needsWatchOf(prs) {
-  const unwatched = (prs ?? []).filter((p) => p.includes(":open(unwatched)"));
-  return unwatched.length ? { needsWatch: true, needsWatchPrs: unwatched } : { needsWatch: false };
 }
 
 // 命名体检：标题是侧栏里唯一的识别入口。三类必须改：原文堆砌（raw）、超宽（wide，>20 个汉字，ASCII 算半个）、
@@ -350,7 +342,7 @@ async function capacityEnv(env, ctx) {
   };
 }
 
-const QUIET_FIELDS = ["id", "link", "title", "status", "prs", "lastMsgAt", "lastRunEndedAt", "lastActivityAt", "minutesSinceLastMessage", "distinctRecentCommands", "waitingResources", "hold", "triage", "triageReasons"];
+const QUIET_FIELDS = ["scope", "pendingHandoff", "latestRunId", "id", "link", "title", "status", "prs", "lastMsgAt", "lastRunEndedAt", "lastActivityAt", "minutesSinceLastMessage", "distinctRecentCommands", "waitingResources", "hold", "triage", "triageReasons"];
 const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o[k] !== undefined).map((k) => [k, o[k]]));
 
 const HANDOFF_LINK_RE = /^<?t3-thread:\/\/v2\/([^/]+)\/([^/<>]+)>?$/;
@@ -414,6 +406,8 @@ export function maintenancePrGate(health, count, lastRunEndedAt) {
   return { openPrIdle: true };
 }
 
+const directPr = (p) => ["created", "agent", "manual"].includes(p.source);
+
 async function snapshotEnv(env, ctx) {
   const now = Date.now();
   const envArg = env.isLocal ? null : env.environmentId;
@@ -428,21 +422,27 @@ async function snapshotEnv(env, ctx) {
   const patrolExcluded = [];
   const idleStates = new Map();
   const classified = await pool(eligible, ctx.conc, async (t) => {
-    if (ctx.isManaged(env.environmentId, t.threadId)) {
+    const persistent = ctx.isManaged(env.environmentId, t.threadId);
+    let lookupError;
+    const lookup = !persistent && (t.pullRequestCount || t.openPullRequestCount || t.pullRequests?.length)
+      ? await call("list_thread_pull_requests", { threadId: t.threadId, ...scope }).catch((e) => {
+          lookupError = "PR 关联读取失败：" + e.message;
+          return null;
+        })
+      : null;
+    // 旧版缺 source 的记录仅作维护证据，堆叠关系不授予本线收尾权限。
+    const prList = (lookup?.pullRequests ?? []).filter((p) => p.source == null || directPr(p));
+    const closeoutPrs = prList.filter(directPr);
+    const closeout = closeoutPrs.some((p) => ["open", "merged"].includes(p.state));
+    if (persistent || closeout) {
       const fault = ["failed", "interrupted", "cancelled"].includes(t.status) ? { fault: "failed", faultRunId: t.latestRunId ?? null } : {};
-      return { ...t, ...fault };
+      return { ...t, ...fault, ...(persistent ? {} : { closeoutPrs }) };
     }
     const naming = renameOf(t.title, (t.pullRequests ?? []).filter((p) => p.source === "created").map((p) => `${p.repository}#${p.number}:${p.state}`));
-    const maybePrCheck = !LIVE.has(t.status) && (
-      (t.pullRequestCount ?? 0) > 0
-      || (t.pullRequests ?? []).some((p) => p.state === "merged" || p.state === "open")
-    );
-    const [health, idle, livePrsResp] = await Promise.all([
+    const [health, idle] = await Promise.all([
       inspectMaintenance(t, scope, ctx.cfg.thresholds, now),
       idleStateOf(scope, t, ctx),
-      maybePrCheck ? call("list_thread_pull_requests", { threadId: t.threadId, ...scope }).catch(() => null) : null,
     ]);
-    const prList = livePrsResp?.pullRequests?.length ? livePrsResp.pullRequests : (t.pullRequests ?? []);
     const openPrs = prList.filter((p) => p.state === "open");
     const mergedPrs = prList.filter((p) => p.state === "merged").map((p) => `${p.repository}#${p.number}:merged`);
     const mergedIdle = Boolean(!LIVE.has(t.status) && !openPrs.length && mergedPrs.length);
@@ -472,10 +472,10 @@ async function snapshotEnv(env, ctx) {
       ...(pendingHandoff ? { pendingHandoff } : {}),
       ...(hold ? { hold } : {}),
       ...(t.updatedAt ? { updatedAt: t.updatedAt } : {}),
-      ...naming, ...health,
+      ...naming, ...health, ...(lookupError ? { error: lookupError } : {}),
     };
-    if (health.fault || naming.needsRename || health.error || mergedIdle || reviewIdle || pendingHandoff) maintenance.push(item);
-    patrolExcluded.push({ id: item.id, title: item.title, link: item.link, reason: "无派出或交接目标台账" });
+    if (health.fault || naming.needsRename || item.error || mergedIdle || reviewIdle || pendingHandoff) maintenance.push(item);
+    patrolExcluded.push({ id: item.id, title: item.title, link: item.link, reason: "无派活、交接目标或本线 PR 依据" });
     idleStates.set(t.threadId, idle);
     return null;
   });
@@ -486,37 +486,38 @@ async function snapshotEnv(env, ctx) {
         id: t.threadId,
         link: t.link,
         title: clip(t.title, 80),
-        fault: t.fault, queuedRunId: t.queuedRunId, lastActivityAt: t.lastActivityAt,
+        fault: t.fault, faultRunId: t.faultRunId, latestRunId: t.latestRunId, queuedRunId: t.queuedRunId, lastActivityAt: t.lastActivityAt,
+        ...(t.closeoutPrs ? { scope: "pr-closeout" } : {}),
         createdBy: t.createdBy,
         status: t.status,
         updatedAt: t.updatedAt,
         projectId: t.projectId,
         model: `${t.providerInstanceId}/${t.model}`,
-        prs: (t.pullRequests ?? []).map((p) => `${p.repository}#${p.number}:${p.state}${p.watching === false ? "(unwatched)" : ""}`),
+        prs: (t.closeoutPrs ?? t.pullRequests ?? []).map((p) => `${p.repository}#${p.number}:${p.state}${p.watching === false ? "(unwatched)" : ""}`),
       };
       try {
         // tailOf 与 list_thread_pull_requests 并发，减少串行往返。
         const [tail, livePrsResp] = await Promise.all([
           tailOf(envArg, t, ctx, now),
-          call("list_thread_pull_requests", { threadId: t.threadId, ...scope }).catch(() => null),
+          t.closeoutPrs ? { pullRequests: t.closeoutPrs } : call("list_thread_pull_requests", { threadId: t.threadId, ...scope }).catch(() => null),
         ]);
         const livePrs = livePrsResp?.pullRequests;
         // 挂了监听的 open PR 仍要对账：订阅存在 ≠ 事件真的唤醒了线程。
         // latestAt 晚于线程最后消息说明有新结论而线程没反应——标 (stale)，按「监听掉了」处理。
         const lastMsgMs = Date.parse(tail.lastMsgAt ?? "") || 0;
         const health = [];
-        const unwatchedUrls = [];
+        const unwatched = new Map();
         const prs = livePrs
           ? await pool(
               livePrs, ctx.conc, async (p) => {
                 let tag = `${p.repository}#${p.number}:${p.state}${p.watching === false ? "(unwatched)" : ""}`;
                 if (p.state !== "open") return tag;
-                if (p.watching === false && p.url) unwatchedUrls.push(p.url);
+                if (p.watching === false && p.url) unwatched.set(p.url, tag);
                 const live = await prLiveOf(tag, p.url);
                 if (!live) return tag;
                 if (live.unavailable) return `${tag}(health-unavailable)`;
                 health.push(live);
-                if (p.watching !== false && live.latestAt && Date.parse(live.latestAt) > lastMsgMs) tag += "(stale)";
+                if (live.latestAt && Date.parse(live.latestAt) > lastMsgMs) tag += "(stale)";
                 return tag;
             })
           : base.prs;
@@ -541,7 +542,7 @@ async function snapshotEnv(env, ctx) {
           inlineP0P2: h.inlineP0P2,
         }));
         const openPrUrls = Object.fromEntries((livePrs ?? []).filter((p) => p.state === "open" && p.url).map((p) => [`${p.repository}#${p.number}`, p.url]));
-        return { ...base, prs, ...tail, ...(Object.keys(openPrUrls).length ? { openPrUrls } : {}), ...needsWatchOf(prs), ...(unwatchedUrls.length ? { needsWatchUrls: unwatchedUrls } : {}), ...renameOf(t.title, prs), ...convergenceOf(health), ...(prHealth.length ? { prHealth } : {}) };
+        return { ...base, prs, ...tail, ...(Object.keys(openPrUrls).length ? { openPrUrls } : {}), needsWatch: unwatched.size > 0, ...(unwatched.size ? { needsWatchUrls: [...unwatched.keys()], needsWatchPrs: [...unwatched.values()] } : {}), ...renameOf(t.title, prs), ...convergenceOf(health), ...(prHealth.length ? { prHealth } : {}) };
       } catch (e) {
         // 取不到详情 ≠ 线程没事：标成 incomplete，报告必须逐条交代（否则会被当成「推进中」）。
         return { ...base, ...renameOf(t.title, base.prs), error: String(e.message ?? e), incomplete: true };

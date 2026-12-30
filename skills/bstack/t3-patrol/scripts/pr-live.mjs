@@ -133,6 +133,7 @@ export function credentialFor(base) {
   try {
     const u = new URL(base);
     const out = execFileSync("git", ["credential", "fill"], {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
       input: `protocol=${u.protocol.replace(":", "")}\nhost=${u.host}\n\n`,
       encoding: "utf8",
       timeout: 10000,

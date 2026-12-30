@@ -62,7 +62,7 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
           data = {
             pullRequests: a.threadId === "merged-counted"
               ? [{ state: "merged", repository: "owner/heavy", number: 846 }]
-              : [],
+              : top.find((x) => x.threadId === a.threadId)?.pullRequests ?? [],
           };
         }
         else if (name === "t3_thread_read") {
@@ -96,7 +96,7 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  const env = { PATH: process.env.PATH, HOME: dir, BSTACK_CONFIG_DIR: dir,
+  const env = { GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", PATH: process.env.PATH, HOME: dir, BSTACK_CONFIG_DIR: dir,
     T3_MCP_URL: `http://127.0.0.1:${server.address().port}`, T3_MCP_BEARER_TOKEN: "fixture-only" };
   const script = fileURLToPath(new URL("./patrol-snapshot.mjs", import.meta.url));
   for (const mode of [["--capacity-only"], []]) {
@@ -183,15 +183,21 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
     assert.equal(e.candidates.find((x) => x.id === "background").hold.waitFor, "门禁结果");
   }
   const protectedIds = ["impl0", "impl3", "background", "discussion", "merged"];
-  top.find((x) => x.threadId === "impl3").pullRequests[0].source = "created";
   top.find((x) => x.threadId === "merged").pullRequests[0].source = "manual";
   top.find((x) => x.threadId === "background").title = "Act as 运维助手";
+  const url = "https://example.invalid/o/r/pulls/3";
+  Object.assign(top.find((x) => x.threadId === "impl3").pullRequests[0], { url, watching: false });
+  const stacked = { source: "stack", repository: "o/r", state: "open", number: 4, watching: false, url: url + "4" };
+  top.find((x) => x.threadId === "merged").pullRequests.push(stacked);
+  top.find((x) => x.threadId === "discussion").pullRequests.push(stacked, { ...stacked, source: "manual", state: "closed", number: 5 });
   stale = true;
   writeFileSync(ledger, records.filter((r) => !protectedIds.includes(r.threadId)).concat([
     { event: "launched", environmentId: "other", threadId: "impl3" }, // 同名异环境不能冒认
     { event: "claimed", environmentId: "mini", threadId: "impl0" }, // 认领不等于派出
   ]).map((r) => JSON.stringify(r)).join("\n"));
   for (const mode of [[], ["--full"], ["--capacity-only"]]) {
+    top.find((x) => x.threadId === "impl3").pullRequests[0].source = mode.length ? "created" : "agent";
+    if (mode.includes("--full")) top.find((x) => x.threadId === "discussion").pullRequests[0] = { ...stacked, state: "merged" };
     detailReads.length = 0;
     const { stdout } = await exec(process.execPath, [script, "--self", "self", ...mode], { env, timeout: 15000 });
     const e = JSON.parse(stdout).environments[0];
@@ -200,15 +206,21 @@ test("完整/容量快照一致排除 Fast Ship 审查，保留实现父线程�
       assert.ok(e.openThreads.some((x) => x.id === "impl0"), "派活查重仍保留非巡检线程");
       continue;
     }
-    assert.deepEqual(e.maintenance.map((x) => x.id).sort(), ["background", "impl0", "impl3", "merged"]);
+    assert.deepEqual(e.maintenance.map((x) => x.id).sort(), ["background", "impl0"]);
     assert.equal(e.maintenance.find((x) => x.id === "impl0").fault, "stalled-queued");
     assert.equal(e.maintenance.find((x) => x.id === "impl0").queuedRunId, "queued-1");
-    assert.equal(e.maintenance.find((x) => x.id === "impl3").fault, "failed");
+    assert.deepEqual(e.needsWatchThreads.find((x) => x.id === "impl3").urls, [url]);
+    assert.ok(!e.needsWatchThreads.some((x) => x.id === "merged"));
+    const merged = e.candidates.find((x) => x.id === "merged");
+    assert.deepEqual(merged.prs, ["owner/heavy#11:merged"]);
+    assert.equal(merged.openPrUrls, undefined);
+    assert.ok(merged.triageReasons.includes("PR 已合并未收结"));
+    assert.ok(!merged.needsRename);
+    assert.equal(e.candidates.find((x) => x.id === "impl3").fault, "failed");
     assert.equal(e.maintenance.find((x) => x.id === "background").needsRename, true);
-    assert.equal(e.maintenance.find((x) => x.id === "merged").mergedIdle, true);
-    assert.deepEqual(e.maintenance.find((x) => x.id === "merged").prs, ["owner/heavy#11:merged"]);
+    for (const id of ["impl3", "merged"]) assert.equal(e.candidates.find((x) => x.id === id).scope, "pr-closeout");
     for (const key of ["candidates", "needsWatchThreads", "convergenceAuditThreads"]) {
-      assert.ok(!e[key].some((x) => protectedIds.includes(x.id)), key);
+      assert.ok(!e[key].some((x) => ["impl0", "background", "discussion"].includes(x.id)), key);
     }
   }
   // 列表仅给 pullRequestCount=1/openPullRequestCount=0 时通过 list_thread_pull_requests 识别已合并结案，并受 hold.recheckAt 增量压制。

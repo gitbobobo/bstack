@@ -208,3 +208,16 @@ test("待交接精细分诊：就绪待建线/等待中可压制，目标进展/
   assert.deepEqual(triageOf({ ...launched, handoffTarget: { status: "failed", hasWorkActivity: false } }, { since, thresholds, now: NOW, hold }).triageReasons, ["交接目标异常"]);
   assert.deepEqual(triageOf({ ...launched, handoffTarget: { status: "queued", queuedSince: ago(45), hasWorkActivity: false } }, { since, thresholds, now: NOW, hold }).triageReasons, ["交接目标排队超时"]);
 });
+
+test("交回前已有的失败审查或冲突在增量轮仍需研判", () => {
+  for (const h of [{ headReview: { state: "REQUEST_CHANGES" } }, { headReview: { state: "CHANGES_REQUESTED" } }, { checks: [{ state: "failure", at: ago(120) }] }, { mergeable: "Conflicting" }, { mergeable: "DIRTY" }]) {
+    const result = tri({ status: "completed", lastRunEndedAt: since, prHealth: [{ ...h, latestAt: ago(120) }] });
+    assert.ok(result.triageReasons.includes("PR 门禁未通过"));
+  }
+});
+
+test("收尾候选缺监听进入研判，明确等待时压住持续原因", () => {
+  const c = { scope: "pr-closeout", status: "completed", needsWatch: true, prHealth: [{ headReview: { state: "REQUEST_CHANGES" } }] };
+  assert.ok(tri(c).triageReasons.includes("待核监听"));
+  assert.equal(triageOf(c, { since, thresholds, now: NOW, hold: { recheckAt: ago(-5) } }).triage, "quiet");
+});
