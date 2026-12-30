@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { runCalls, watchAll } from "./patrol-batch.mjs";
 import { maintenancePrGate } from "./patrol-snapshot.mjs";
-import { requireReceipts, deviceRequestBlock, deviceCheckMessage, judgeBatches, judgeInput, mergeDecisions, packOf, reportOf, reviewLine, settleGuard } from "./patrol-round.mjs";
+import { recordRoundProgress, requireReceipts, deviceRequestBlock, deviceCheckMessage, judgeBatches, judgeInput, mergeDecisions, packOf, reportOf, reviewLine, settleGuard } from "./patrol-round.mjs";
 
 test("维护收尾分开待审、纯 review、基线待核；计数字段是数字", () => {
   const review = { name: "代码审查", state: "success" };
@@ -377,4 +377,42 @@ test("start 缺少 MCP 会话时直接退出 2 且不残留空轮次目录；收
   assert.equal(r.status, 2);
   const after = existsSync(base) ? readdirSync(base).filter((n) => !before.has(n)) : [];
   assert.deepEqual(after, [], "缺会话退出 2 不应创建空轮次目录");
+});
+
+test("漏批立即续查，离线保留干预，恢复后按新证据更新", () => {
+  const state = { threads: { "offline/a": { followUp: "验证补丁" }, "env/gone": {} } };
+  const snap = { environments: [{ environmentId: "offline", error: "断线" }, { environmentId: "env", candidates: [{ id: "x", triage: "hot" }] }] };
+  const now = Date.parse("2026-12-01T00:00:00Z");
+  recordRoundProgress(state, snap, [], now);
+  assert.equal(state.threads["offline/a"].followUp, "验证补丁");
+  assert.equal(state.threads["env/gone"], undefined);
+  assert.equal(Date.parse(state.threads["env/x"].recheckAt), now);
+  assert.match(reportOf(snap, []), /研判未完成/);
+  const d = { environmentId: "env", threadId: "x", action: "send", kind: "协调", summary: "已定位缺失依赖", followUp: "核验构建产物", results: [{ ok: true, verified: "已启动" }] };
+  recordRoundProgress(state, snap, [d], now);
+  recordRoundProgress(state, snap, [{ ...d, action: "rename", followUp: undefined }], now);
+  const h = state.threads["env/x"];
+  assert.equal(h.followUp, d.followUp);
+  assert.deepEqual(h.receipts, ["已启动"]);
+  assert.equal(Date.parse(h.recheckAt), now + 3600000);
+  recordRoundProgress(state, snap, [{ ...d, action: "settle", followUp: undefined }], now);
+  assert.equal(state.threads["env/x"].recheckAt, undefined);
+});
+
+test("复查按开局算，失败立即到期，改名可结束旧约定，漏掉维护批次继续复查", () => {
+  const generatedAt = "2026-12-01T10:00:00Z";
+  const now = Date.parse(generatedAt) + 360000;
+  const snap = { generatedAt, environments: [{ environmentId: "e", maintenance: [{ id: "m" }], candidates: [{ id: "x", triage: "hot" }] }] };
+  const state = { threads: { "e/m": { waitFor: "等待合并", recheckAt: "2026-12-01T13:00:00Z" } } };
+  const d = { environmentId: "e", threadId: "x", action: "send" };
+  recordRoundProgress(state, snap, [d], now);
+  assert.equal(state.threads["e/x"].recheckAt, "2026-12-01T11:00:00.000Z");
+  assert.equal(state.threads["e/m"].waitFor, "等待合并");
+  assert.equal(Date.parse(state.threads["e/m"].recheckAt), now);
+  assert.match(reportOf(snap, [d]), /下轮复查：m/);
+  recordRoundProgress(state, snap, [{ ...d, results: [{ ok: false, error: "离线" }] }], now);
+  assert.equal(Date.parse(state.threads["e/x"].recheckAt), now);
+  assert.deepEqual(state.threads["e/x"].receipts, ["离线"]);
+  recordRoundProgress(state, { ...snap, generatedAt: new Date(now).toISOString() }, [{ ...d, action: "rename" }], now + 1);
+  assert.equal(state.threads["e/x"].recheckAt, undefined);
 });

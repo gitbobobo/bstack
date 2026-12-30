@@ -55,13 +55,13 @@ test("库存目标 = 倍数 × 可派设备所属池名额；devices 限定设�
   assert.equal(stale[0].stock, 0, "过期 ready 不计库存");
 });
 
-test("库存够就不列候选；缺口仓库只列不在库存里的题目，表长按缺口", () => {
+test("库存够仍查新 Bug；缺口仓库只列不在库存里的题目，表长按缺口", () => {
   let listed = [];
   const full = { [MUS]: [1, 2, 3].map((i) => saved(cand(`INT-${i}`, "x"), { devices: ["pc", "mini"] })), [TMA]: [4, 5, 6].map((i) => saved(cand(`INT-${i}`, "x"), { devices: ["mini"] })) };
   const none = buildPlan({ capacity: { environments: [env("e-pc"), env("e-mini")] }, config: { ...config, stock: { multiplier: 1 } }, environments, ledger: [], candidatePool: full, now: NOW,
-    listOf: (repo) => (listed.push(repo), { candidates: [], skipped: [] }) });
-  assert.deepEqual(none.repos, []);
-  assert.deepEqual(listed, []);
+    listOf: (repo) => (listed.push(repo), { candidates: [cand("INT-20", "新功能"), cand("INT-21", "崩溃")], skipped: [] }) });
+  assert.deepEqual(none.repos[0].shortlist.map(c => c.ref), ["INT-21", "INT-20"]);
+  assert.deepEqual(listed, [MUS, TMA]);
 
   const many = Array.from({ length: 12 }, (_, i) => cand(`INT-${100 + i}`, `第 ${i} 个功能错误`));
   const plan = buildPlan({
@@ -96,7 +96,7 @@ test("仓库总库存达标仍补空位设备；在派题不算库存，近期�
   const plan = buildPlan({ ...inputs, listOf: () => ({ candidates: [a, b, active], skipped: [] }) });
   const brief = repoBriefOf(plan, MUS, { capacity });
   assert.equal(brief.need, 0);
-  assert.deepEqual(plan.repos.map((r) => r.repo), [MUS]);
+  assert.deepEqual(plan.repos.map((r) => r.repo), [MUS, TMA]);
   assert.deepEqual(brief.deviceGaps, [{ device: "pc", pool: "heavy", free: 1, stock: 0, need: 1 }]);
   assert.deepEqual(brief.deviceReviews.map((x) => [x.ref, x.devices]), [[a.ref, ["pc"]]]);
   assert.equal(skipReasonOf(plan.repos[0]), null, "没有新题也派设备重核");
@@ -165,18 +165,19 @@ test("没有待办的缺货仓库给出 skip，跳过补货；台账线程已结
   assert.equal(skipReasonOf(idle), null, "线程命中要主代理复核范围");
 });
 
-test("用户优先项在截表前提升，暂缓排除", () => {
+test("截表前 Bug 优先于用户标记的非 Bug，同类用户标记优先，暂缓排除", () => {
   const ordinary = Array.from({ length: 10 }, (_, i) => cand(`INT-${i}`, "启动崩溃"));
   const plan = buildPlan({
     capacity: { environments: [env("e-pc", [1, 0])] }, config, environments, ledger: [],
     listOf: () => ({ candidates: [...ordinary,
+      cand("INT-89", "播放中断", { labels: ["bug", "bstack:priority"] }),
       cand("INT-90", "架构重构", { labels: ["bstack:priority"] }),
       cand("INT-91", "启动崩溃", { labels: ["bstack:priority", "bstack:defer"] }),
     ], skipped: [] }),
   });
   const r = plan.repos[0];
-  assert.equal(r.shortlist[0].ref, "INT-90");
-  assert.ok(r.shortlist.slice(1).every((c) => !c.priority));
+  assert.equal(r.shortlist[0].ref, "INT-89");
+  assert.ok(r.shortlist.slice(1).every((c) => c.bug && !c.priority));
   assert.ok(r.excluded.some((c) => c.ref === "INT-91"));
 });
 
@@ -226,4 +227,33 @@ test("建线复核：同设备同池合计不超实际空位", () => {
   assert.equal(over.length, 1);
   assert.match(over[0], /B.*实际空位 1/);
   assert.match(capacityErrors({ launches: [l("p-x", "C")] }, capacity)[0], /找不到/);
+});
+
+test("旧库存和用户改标进入排序复核，已有正文判断优先且不刷新核验时间", () => {
+  const a = cand("INT-1", "同步中断", { labels: ["bug"] });
+  const b = cand("INT-2", "错误提示文案", { labels: ["bstack:priority"] });
+  const entries = [saved(a), saved(b, { bug: false })];
+  const before = structuredClone(entries);
+  const capacity = { environments: [env("e-pc")] };
+  const plan = buildPlan({ capacity, config, environments, ledger: [], now: NOW,
+    candidatePool: { [MUS]: entries }, listOf: () => ({ candidates: [a, b], skipped: [] }) });
+  assert.equal(skipReasonOf(plan.repos[0]), null);
+  const brief = repoBriefOf(plan, MUS, { capacity });
+  assert.deepEqual(brief.rankReviews.map(x => [x.id, x.bug, x.priority]), [[a.id, true, false], [b.id, false, true]]);
+  assert.deepEqual(entries, before);
+});
+
+test("开局满载仍发现旧 Bug、未知标题及来源改标，过期结论保留分类", () => {
+  const pc = env("e-pc");
+  pc.capacity.freeByRepo[MUS] = 0;
+  const old = cand("INT-1", "切歌后封面不刷新");
+  const current = cand("INT-2", "增强", { labels: ["bstack:priority"], updatedAt: "2026-11-02" });
+  const pool = [saved(old, { bug: true, checkedAt: "2026-01-01" }), saved(current, { bug: false, issueUpdatedAt: "2026-11-01" })];
+  const plan = buildPlan({ capacity: { environments: [pc] }, config: { ...config, stock: { multiplier: 1 } }, environments, ledger: [], now: NOW,
+    candidatePool: { [MUS]: pool }, listOf: () => ({ candidates: [old, current, cand("INT-3", "音量跳变")], skipped: [] }) });
+  const r = plan.repos[0];
+  assert.equal(r.deficit, 0);
+  assert.deepEqual(r.shortlist.map(c => [c.ref, c.bug]), [["INT-1", true], ["INT-3", false]]);
+  assert.equal(r.rankReviews[0].sourceChanged, true);
+  assert.equal(r.rankReviews[0].updatedAt, current.updatedAt);
 });

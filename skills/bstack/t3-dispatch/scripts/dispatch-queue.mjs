@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// 出队派活：按快照的实际空位，先建待交接线程，再按题库顺序弹出 ready 题目建线。主代理不挑题，只跑这一条命令。
+// 出队派活：按快照的实际空位，先建待交接线程，再按题库顺序弹出 ready 题目建线。可用本轮优先清单调整顺序。
 //
-// 用法：node dispatch-queue.mjs --capacity <快照> [--patrol | --user] [--dry-run]
+// 用法：node dispatch-queue.mjs --capacity <快照> [--order <优先清单>] [--patrol | --user] [--dry-run]
 // 快照可以是完整快照或 --capacity-only；--patrol 用巡检固定模型，否则用 t3-dispatch 配置的 model。
 // --user 表示用户当面要求派活：跳过 mode 与 PAUSE 闸，perRun 仍封顶。
 // 顺序：
 //   1. 闸：config.mode 为 off、repos 为空或 ~/.config/bstack/PAUSE 存在时不出队；mode 为 dry-run 等同 --dry-run。
 //   2. 交接：pendingHandoffs 中带 launch 且未建线的，先核同需求前序，再按 waitingSince 占目标设备同池空位建线，并回写 launchedThreadLink；
 //      每条就绪交接只用一个名额，等待前置或设备的交接保留在队列；带 needsUser（等用户授权）的不建线也不占池，即使写了 launch。
-//   3. 题库：各仓库轮流弹出未过期 ready 条目，设备取条目 devices 与配置 devices 的交集里第一个有空位的；
+//   3. 题库：各仓库轮流弹出未过期 ready 条目，设备取条目 devices 与配置 devices 的交集中优先保留其他任务独占的空位；
 //      弹出前复核来源：已关闭、出了 PR、离开准入状态或加了暂缓标签的移出题库，正文有更新的改回 pending 待重核，都不占空位。
 //   4. 派出复用 dispatch-launch（查重、认领、建线、记账、回读）；派出、已有线程或已被认领的从题库移除。
 // 每轮总数受 limits.perRun 与 limits.perDay 余量封顶。
@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./dispatch-config.mjs";
 import { ledgerSummary, readLedger, run } from "./issue-source.mjs";
-import { labelPolicy } from "./dispatch-labels.mjs";
+import { dispatchTier, labelPolicy } from "./dispatch-labels.mjs";
 import { applyPatch, readPool, removeIds, stockOf } from "./candidate-pool.mjs";
 import { launchConfigFor, launchOne } from "./dispatch-launch.mjs";
 import { configDir, loadEnvironments, PATROL_MODEL } from "../../t3-patrol/scripts/patrol-config.mjs";
@@ -86,7 +86,7 @@ function handoffGate(handoffs, managedThreads) {
 }
 
 // 只决定出队顺序；check(entry, repo) 返回 freshnessOf 结果，不通过的题目不占空位。
-export function queuePlan({ capacity, config, environments, pool, ledger, handoffs = [], managedThreads = [], check = () => ({ ok: true }), now = Date.now() }) {
+export function queuePlan({ capacity, config, environments, pool, ledger, order = [], handoffs = [], managedThreads = [], check = () => ({ ok: true }), now = Date.now() }) {
   const summary = ledgerSummary(ledger, { now });
   const dayLeft = config.limits.perDay > 0 ? Math.max(0, config.limits.perDay - summary.launched) : Infinity;
   let budget = Math.min(config.limits.perRun, dayLeft);
@@ -168,29 +168,46 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
     if (e.event === "launched") lastLaunch.set(e.repo, i);
   });
   queues.sort((a, b) => (lastLaunch.get(a.repo) ?? -1) - (lastLaunch.get(b.repo) ?? -1));
+  // 优先项只重排已准入的库存，仍经过下游容量、来源复核和认领。
+  if (!Array.isArray(order)) throw new Error("优先清单须为数组");
+  const first = [];
+  for (const item of order) {
+    if (![item?.repo, item?.id, item?.reason].every(x => typeof x === "string" && x.trim())) {
+      throw new Error("优先项须含 repo、id、reason");
+    }
+    const q = queues.find(q => lower(q.repo) === lower(item.repo));
+    const i = q?.entries.findIndex(e => e.id === item.id) ?? -1;
+    if (i >= 0) first.push({ ...q, entries: q.entries.splice(i, 1), reason: item.reason });
+  }
+  queues.unshift(...first);
   const picks = [];
   const dropped = [];
   const recheck = [];
-  for (let progress = true; budget > 0 && progress;) {
-    progress = false;
-    for (const q of queues) {
-      if (budget <= 0) break;
-      let e;
-      while (!e) {
-        const i = q.entries.findIndex((x) => x.devices.some((alias) => fits(alias, q)));
-        if (i < 0) break;
-        const [x] = q.entries.splice(i, 1);
-        const v = check(x, q.repo);
-        if (v.ok) e = x;
-        else (v.drop ? dropped : recheck).push({ repo: q.repo, id: x.id, ref: x.ref, reason: v.drop ?? v.recheck ?? v.error });
+  // 每一档用尽适配空位再进入下一档，临时调序和公平轮询仅在同档生效。
+  const tiers = new Set(queues.flatMap(q => q.entries.map(dispatchTier)));
+  for (const tier of [...tiers].sort((a, b) => a - b)) {
+    for (let progress = true; budget > 0 && progress;) {
+      progress = false;
+      for (const q of queues) {
+        if (budget <= 0) break;
+        let e;
+        while (!e) {
+          const i = q.entries.findIndex((x) => dispatchTier(x) === tier && x.devices.some((alias) => fits(alias, q)));
+          if (i < 0) break;
+          const [x] = q.entries.splice(i, 1);
+          const v = check(x, q.repo);
+          if (v.ok) e = x;
+          else (v.drop ? dropped : recheck).push({ repo: q.repo, id: x.id, ref: x.ref, reason: v.drop ?? v.recheck ?? v.error });
+        }
+        if (!e) continue;
+        const choices = e.devices.filter(a => fits(a, q));
+        const alias = choices.length === 1 ? choices[0] : leastContested(choices, q);
+        const hit = slotFor(capacity, slots, environments[alias].environmentId, q.repo);
+        hit.slot.used++;
+        budget--;
+        progress = true;
+        picks.push({ ...(q.reason ? { priorityReason: q.reason } : {}), repo: q.repo, entry: e, alias, environmentId: hit.slot.environmentId, projectId: hit.projectId, slot: hit.slot });
       }
-      if (!e) continue;
-      const alias = e.devices.find((a) => fits(a, q));
-      const hit = slotFor(capacity, slots, environments[alias].environmentId, q.repo);
-      hit.slot.used++;
-      budget--;
-      progress = true;
-      picks.push({ repo: q.repo, entry: e, alias, environmentId: hit.slot.environmentId, projectId: hit.projectId, slot: hit.slot });
     }
   }
   for (const slot of slots.values()) {
@@ -202,6 +219,25 @@ export function queuePlan({ capacity, config, environments, pool, ledger, handof
     if (q.allowed && !q.allowed.has(alias)) return null;
     const id = environments[alias]?.environmentId;
     return id ? slotFor(capacity, slots, id, q.repo)?.slot : null;
+  }
+  function leastContested(choices, q) {
+    const demand = new Map();
+    for (const other of queues) {
+      for (const entry of other.entries) {
+        const options = new Set(entry.devices.filter(a => fits(a, other)).map(a => slotForAlias(a, other)));
+        if (options.size !== 1) continue;
+        const [slot] = options;
+        if (!demand.has(slot)) demand.set(slot, []);
+        demand.get(slot).push(dispatchTier(entry));
+      }
+    }
+    // 每个池按优先档次预留独占需求。占用一席只会挤掉最后一个可排入的任务。
+    const displacedTier = alias => {
+      const slot = slotForAlias(alias, q);
+      const exclusive = demand.get(slot) ?? [];
+      return exclusive.sort((a, b) => a - b)[slot.free - slot.used - 1] ?? Infinity;
+    };
+    return choices.reduce((best, alias) => displacedTier(alias) > displacedTier(best) ? alias : best);
   }
   function fits(alias, q) {
     const slot = slotForAlias(alias, q);
@@ -285,7 +321,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
   try {
     const file = opt("capacity");
     if (!file) {
-      console.error("用法：node dispatch-queue.mjs --capacity <快照> [--patrol | --user] [--dry-run]");
+      console.error("用法：node dispatch-queue.mjs --capacity <快照> [--order <优先清单>] [--patrol | --user] [--dry-run]");
       process.exit(2);
     }
     const { config, errors } = loadConfig();
@@ -312,10 +348,15 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
         return freshnessOf(entry, issue, config.repos.find((r) => r.repo === repo));
       } catch (e) { return { error: `来源复核失败：${e.message}` }; }
     };
-    const plan = queuePlan({ capacity, config, environments, pool: readPool().state, ledger: readLedger(), handoffs: state.pendingHandoffs, managedThreads: state.managedThreads, check });
+    if (args.includes("--order") && (!opt("order") || opt("order").startsWith("--"))) throw new Error("--order 缺少文件路径");
+    const order = args.includes("--order") ? JSON.parse(readFileSync(opt("order"), "utf8").replace(/^\uFEFF/, "")) : [];
+    const plan = queuePlan({ capacity, config, order, environments, pool: readPool().state, ledger: readLedger(), handoffs: state.pendingHandoffs, managedThreads: state.managedThreads, check });
     const out = { budget: plan.budget, dryRun, modelSelection, handoffs: [], launched: [], dropped: plan.dropped, recheck: plan.recheck };
     for (const x of plan.handoffPlan) out.handoffs.push({ source: x.handoff.sourceLink, target: x.target, ...(x.blocked ? { blocked: x.blocked } : {}) });
     const launches = plan.picks;
+    if (order.length) out.prioritized = launches.filter(p => p.priorityReason).map(p => ({
+      repo: p.repo, id: p.entry.id, reason: p.priorityReason,
+    }));
     if (dryRun) {
       out.launched = launches.map((p) => ({ ...launchOf(p), device: p.alias, planned: true }));
     } else {

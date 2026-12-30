@@ -313,6 +313,7 @@ export const reviewLine = (d) => [
     d.handoffResolve ? `销账：${d.handoffResolve.outcome}` : "",
     d.reviewEvidence ? "迟到审查：" + d.reviewEvidence : "",
     d.baselineEvidence ? "基线依据：" + d.baselineEvidence : "",
+    d.followUp ? "待验证：" + d.followUp : "",
     d.issueReview ? "主巡检核单：" + d.issueReview : "",
     d.closeout ? `结案：${JSON.stringify(d.closeout)}` : "",
     d.needsUser ? `需要你决定：${d.needsUser}` : "", d.blocker ? `阻塞：${d.blocker}` : ""].filter(Boolean).join("｜"),
@@ -381,15 +382,50 @@ async function verify(c, result) {
   }
 }
 
+function missedItems(snap, decisions) {
+  const judged = new Set(decisions.map(d => threadKey(d.environmentId, d.threadId)));
+  return judgeBatches(snap).flatMap(({ environmentId, items }) =>
+    items.filter(c => !judged.has(threadKey(environmentId, c.id))).map(c => ({ ...c, environmentId })));
+}
+
+export function recordRoundProgress(state, snap, decisions, now = Date.now()) {
+  const alive = new Set();
+  const observed = new Set();
+  state.threads ??= {};
+  for (const e of snap.environments ?? []) {
+    if (e.error) continue;
+    observed.add(e.environmentId);
+    for (const c of [...(e.candidates ?? []), ...(e.maintenance ?? []), ...(e.patrolExcluded ?? [])]) {
+      const key = threadKey(e.environmentId, c.id);
+      alive.add(key);
+    }
+  }
+  for (const c of missedItems(snap, decisions)) {
+    const key = threadKey(c.environmentId, c.id);
+    alive.add(key);
+    state.threads[key] = { waitFor: "上轮研判未完成", ...state.threads[key], recheckAt: new Date(now).toISOString() };
+  }
+  // 环境离线时无法确认线程已经结束。
+  for (const key of Object.keys(state.threads)) {
+    if (!observed.has(key.split("/")[0])) alive.add(key);
+  }
+  recordDecisions(state, decisions.filter(d => alive.has(threadKey(d.environmentId, d.threadId))), {
+    alive, now, started: Date.parse(snap.generatedAt) || now, interval: snap.config?.schedule?.everyMinutes,
+  });
+}
+
 export function reportOf(snap, decisions, { dispatch = null, pendingHandoffs = null, issueSync = null } = {}) {
+  const pending = missedItems(snap, decisions);
   const lines = [`## 巡检 ${snap.generatedAt}`, "", `派活模型：${PATROL_MODEL.model}（${PATROL_MODEL.options.effort}）｜分诊：${snap.triage?.full ? `全量（${snap.triage.reason}）` : "增量"}`];
   for (const e of snap.environments ?? []) {
     lines.push("", `### ${e.alias ?? e.label}`);
     if (e.error) { lines.push(`- 不可读：${e.error}`); continue; }
     for (const d of decisions.filter((x) => x.environmentId === e.environmentId)) {
       const results = (d.results ?? []).map((r) => (r.ok ? r.verified ?? "ok" : `失败：${r.error}`)).join("，");
-      lines.push(`- ${d.link ?? d.threadId} ${d.title ?? ""}：${d.summary}${results ? `｜${results}` : ""}`);
+      lines.push(`- ${d.link ?? d.threadId} ${d.title ?? ""}：${d.summary}${d.followUp ? `｜待验证：${d.followUp}` : ""}${results ? `｜${results}` : ""}`);
     }
+    const missed = pending.filter(c => c.environmentId === e.environmentId);
+    if (missed.length) lines.push(`- 研判未完成，下轮复查：${missed.map(c => c.link ?? c.id).join("、")}`);
     const quiet = (e.candidates ?? []).filter((c) => c.triage === "quiet");
     if (quiet.length) lines.push(`- 静默 ${quiet.length} 个：${quiet.map((c) => c.title).join("、")}`);
     const k = e.checks ?? {};
@@ -631,14 +667,9 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
       if (state.lastRound?.snapshotAt && Date.parse(snap.generatedAt) < Date.parse(state.lastRound.snapshotAt)) {
         throw new Error(`拒绝提交过期轮次：本轮快照 ${snap.generatedAt} 早于已记账水位 ${state.lastRound.snapshotAt}`);
       }
-      const alive = new Set((snap.environments ?? []).flatMap((e) => [
-        ...(e.candidates ?? []).map((c) => threadKey(e.environmentId, c.id)),
-        ...(e.maintenance ?? []).map((m) => threadKey(e.environmentId, m.id)),
-        ...(e.patrolExcluded ?? []).map((x) => threadKey(e.environmentId, x.id)),
-      ]));
       validateMaintenance(snap, decisions);
       requireReceipts(decisions);
-      recordDecisions(state, decisions.filter((d) => alive.has(threadKey(d.environmentId, d.threadId))), { alive });
+      recordRoundProgress(state, snap, decisions);
       commitRound(state, snap);
       saveState(state);
       const dispatchFile = opt("dispatch");

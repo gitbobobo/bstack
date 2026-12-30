@@ -259,3 +259,46 @@ test("无序多目标交接：动态挑选空闲候选（余位多者优先）�
   assert.equal(p2.handoffPlan[0].handoff.targetEnvironmentId, "e-pc");
   assert.match(p2.handoffPlan[0].handoff.launch.message, /> 后续：合并后按同一提示词换新 PR 号交接给 Mac mini$/);
 });
+
+test("本轮优先项跨仓排序，重复、过期、未准入和来源失效项不能抢位", () => {
+  const capacity = { environments: [env("e-pc", [2, 2], { [MUS]: "heavy", [TMA]: "heavy" })] };
+  const pool = { repos: { [MUS]: [entry("a")], [TMA]: [entry("b"), entry("c"), entry("d"), entry("old", { checkedAt: "2020-01-01" }), entry("pending", { state: "pending" })] } };
+  const order = ["missing", "pending", "old", "d", "c", "c"].map(id => ({ repo: TMA, id, reason: "解除依赖" }));
+  const check = e => e.id === "d" ? { drop: "已解决" } : { ok: true };
+  const result = plan({ capacity, pool, order, check });
+  assert.deepEqual(result.picks.map(p => p.entry.id), ["c", "a"]);
+  assert.equal(result.picks[0].priorityReason, "解除依赖");
+  assert.deepEqual(result.dropped.map(e => e.id), ["d"]);
+  assert.deepEqual(plan({ capacity, pool, order, handoffs: [relay("1", "先交接")], check }).picks.map(p => p.entry.id), ["c"]);
+  assert.throws(() => plan({ order: [{}] }), /优先项/);
+});
+
+test("跨仓先派所有适配 Bug，用户标记仅在同类内优先，手动调序也受限", () => {
+  const capacity = { environments: [env("e-pc", [4, 4], { [MUS]: "heavy", [TMA]: "heavy" })] };
+  const pool = { repos: {
+    [MUS]: [entry("feature", { priority: true, title: "错误提示文案", bug: false }), entry("normal")],
+    [TMA]: [entry("legacy", { title: "启动崩溃" }), entry("bug", { bug: true, priority: true }), entry("other", { bug: true }), entry("unfit", { bug: true, devices: ["mini"] })],
+  } };
+  const order = [{ repo: MUS, id: "feature", reason: "用户优先" }];
+  assert.deepEqual(plan({ capacity, pool, order }).picks.map(p => p.entry.id), ["bug", "legacy", "other", "feature"]);
+});
+
+test("跨档多设备任务给单设备任务留位，调序兼容大写仓库名", () => {
+  const capacity = { environments: [env("e-pc", [1, 0]), env("e-mini", [1, 0])] };
+  const pool = { repos: { [MUS]: [entry("pc", { bug: true }), entry("both", { bug: true, priority: true, devices: ["pc", "mini"] })] } };
+  const order = [{ repo: MUS.toUpperCase(), id: "both", reason: "阻塞" }];
+  const { picks } = plan({ capacity, pool, order });
+  assert.deepEqual(picks.map(p => [p.entry.id, p.alias]), [["both", "mini"], ["pc", "pc"]]);
+  assert.equal(picks[0].priorityReason, "阻塞");
+});
+
+test("多平台 Bug 保护独占 Bug 的最后一席，不受另一端标优功能积压干扰", () => {
+  const pool = { repos: { [MUS]: [
+    entry("both", { bug: true, priority: true, devices: ["pc", "mini"] }),
+    entry("pc", { bug: true }),
+    ...["a", "b"].map(id => entry(id, { devices: ["mini"], bug: false, priority: true })),
+  ] } };
+  const picks = free => plan({ capacity: { environments: [env("e-pc", [free, 0]), env("e-mini", [1, 0])] }, pool }).picks.map(p => [p.entry.id, p.alias]);
+  assert.deepEqual(picks(1), [["both", "mini"], ["pc", "pc"]]);
+  assert.deepEqual(picks(2), [["both", "pc"], ["pc", "pc"], ["a", "mini"]]);
+});

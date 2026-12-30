@@ -22,6 +22,9 @@ const repoKey = (v) => {
 export function validateCandidate(e) {
   if (!object(e)) throw new Error("候选须为对象");
   for (const k of ["id", "ref", "title", "scope", "reason", "nextCheck"]) if (!text(e[k])) throw new Error(`候选缺少 ${k}`);
+  for (const key of ["bug", "priority"]) {
+    if (e[key] !== undefined && typeof e[key] !== "boolean") throw new Error(key + " 须为布尔值");
+  }
   if (!["ready", "blocked", "pending"].includes(e.state)) throw new Error("state 须为 ready / blocked / pending");
   if (!["capacity", "priority", "dependency", "evidence"].includes(e.deferredBy)) throw new Error("deferredBy 须为 capacity / priority / dependency / evidence");
   if (e.state === "ready" && !["capacity", "priority"].includes(e.deferredBy)) throw new Error("ready 只能因容量或优先级暂缓");
@@ -99,7 +102,7 @@ export function refillStatus({ repos, pool, envs, environments = {}, activeIds =
     const deviceGaps = [...slots.values()].filter((s) => s.free > s.stock).map((s) => ({ ...s, need: s.free - s.stock }));
     const usable = stock.filter((x) => x.devices.some((alias) => slots.has(alias))).length;
     const target = Math.min(MAX_PER_REPO, multiplier * capacity);
-    return { repo: r.repo, pool: poolName, devices, deviceGaps, maxAgeHours, ...(unknown.length ? { unknownDevices: unknown } : {}), capacity, target, stock: usable, deficit: Math.max(0, target - usable) };
+    return { repo: r.repo, pool: poolName, devices, deviceGaps, hasFree: [...slots.values()].some(s => s.free > 0), maxAgeHours, ...(unknown.length ? { unknownDevices: unknown } : {}), capacity, target, stock: usable, deficit: Math.max(0, target - usable) };
   });
 }
 

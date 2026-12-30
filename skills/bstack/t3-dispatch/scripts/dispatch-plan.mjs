@@ -5,13 +5,13 @@
 // 快照可以是完整快照或 --capacity-only（都带 environments[].projects/capacity/openThreads）。
 // 输出 { refill: [refillStatus…], repos: [{ repo, deficit, devices, shortlist, excluded, parked, poolMissing, ledgerStale, more, skip? }], briefs, warnings }：
 //   refill      各仓库目标库存（stock.multiplier × 可派设备所属池名额）、未过期 ready 库存与缺口
-//   shortlist   缺口仓库的待研判候选（已在库存里的不再列），粗排后取前 max(5, 缺口×2) 条；pooled 是池里已有的过期/阻塞/待核旧结论
+//   shortlist   有可用设备的仓库待研判候选（已在库存里的不再列），粗排后取前 max(5, 缺口×2) 条；pooled 是池里已有的过期/阻塞/待核旧结论
 //   excluded    台账在派、暂缓标签或回读确认未结线程命中（范围待主代理复核）的项
 //   parked      池里 stock.recheckHours 内的阻塞/待核结论且来源没更新过：不重复研判，到期或来源更新后回到 shortlist
 //   poolMissing 池里有、准入列表已没有的条目：主代理核实后移除
 //   ledgerStale 台账在派、但线程已不在可达环境的未结列表里（或认领未记线程）：主代理对账
 //   skip        以上都没有待办时的原因：不写切片、跳过补货
-// 粗排只是排序提示：按标题与标签关键词归类（崩溃/丢数据 → 门禁/构建/发版 → 安全 → 功能错误 → 性能 → 体验 → 重构），用户优先标签在先。
+// 粗排只是排序提示：按标题与标签关键词归类（崩溃/丢数据 → 门禁/构建/发版 → 安全 → 功能错误 → 性能 → 体验 → 重构），Bug 优先，用户标记在同类内优先。
 
 import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -25,7 +25,7 @@ import { call, connect, hasSession, pool } from "../../t3-patrol/scripts/t3-mcp.
 
 const execFileAsync = promisify(execFile);
 
-import { labelPolicy } from "./dispatch-labels.mjs";
+import { bugOf, dispatchTier, labelPolicy } from "./dispatch-labels.mjs";
 import { fresh, readPool, refillStatus, stockOf } from "./candidate-pool.mjs";
 import { findOpenThread, refRe } from "./dispatch-duplicates.mjs";
 
@@ -65,7 +65,7 @@ export function buildPlan({ capacity, config, environments, ledger, listOf, cand
     && Date.parse(c.updatedAt) <= Date.parse(old.issueUpdatedAt);
   const refill = refillStatus({ repos: config.repos, pool: { repos: candidatePool }, envs, environments, activeIds, multiplier: stock.multiplier, maxAgeHours: stock.maxAgeHours, now });
   const repos = [];
-  for (const s of refill.filter((x) => x.deficit > 0 || x.deviceGaps.length)) {
+  for (const s of refill.filter((x) => x.capacity > 0 || x.hasFree)) {
     const entries = candidatePool[s.repo] ?? [];
     const inStock = new Set(stockOf(entries, { now, maxAgeHours: stock.maxAgeHours }).map((e) => e.id));
     const saved = new Map(entries.map((e) => [e.id, e]));
@@ -81,6 +81,11 @@ export function buildPlan({ capacity, config, environments, ledger, listOf, cand
       const old = saved.get(c.id);
       if (inStock.has(c.id)) {
         if (activeIds.has(c.id) || labelPolicy(c.labels).deferred) continue;
+        const priority = labelPolicy(c.labels).priority;
+        const sourceChanged = !old.issueUpdatedAt || Date.parse(c.updatedAt) !== Date.parse(old.issueUpdatedAt);
+        if (sourceChanged || old.bug == null || priority !== (old.priority ?? false)) {
+          (r.rankReviews ??= []).push({ id: c.id, ref: c.ref, updatedAt: c.updatedAt, sourceChanged, title: c.title, labels: c.labels, priority, bug: old.bug ?? bugOf(c) });
+        }
         const recent = fresh(old, now, stock.recheckHours ?? 24) && old.issueUpdatedAt && c.updatedAt
           && Date.parse(c.updatedAt) <= Date.parse(old.issueUpdatedAt);
         const devices = s.deviceGaps.map((g) => g.device).filter((d) => !old.devices.includes(d)
@@ -92,13 +97,14 @@ export function buildPlan({ capacity, config, environments, ledger, listOf, cand
       if (activeIds.has(c.id)) r.excluded.push({ ref: c.ref, title: c.title, reason: "台账里已派出、线程未了结" });
       else if (labelPolicy(c.labels).deferred) r.excluded.push({ ref: c.ref, title: c.title, reason: "bstack:defer 暂缓自动派活" });
       else if (unchanged(old, c)) r.parked.push({ ref: c.ref, state: old.state, checkedAt: old.checkedAt });
-      else cands.push({ ...c, ...rankOf(c), priority: labelPolicy(c.labels).priority, ...(thread ? { threadMatch: thread } : {}),
+      else cands.push({ ...c, ...rankOf(c), bug: old?.bug ?? bugOf(c), priority: labelPolicy(c.labels).priority, ...(thread ? { threadMatch: thread } : {}),
         ...(old ? { pooled: { state: old.state, checkedAt: old.checkedAt, reason: old.reason, nextCheck: old.nextCheck } } : {}) });
     }
-    cands.sort((a, b) => Number(b.priority) - Number(a.priority) || a.needsInfo - b.needsInfo || a.rank - b.rank || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    cands.sort((a, b) => dispatchTier(a) - dispatchTier(b) || a.needsInfo - b.needsInfo || a.rank - b.rank || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    // 即使开局满载，收尾后也可能释放空位。关键词只排序，不排除未知项。
     const n = Math.max(5, Math.max(s.deficit, ...s.deviceGaps.map((g) => g.need)) * 2);
-    r.shortlist = cands.slice(0, n).map(({ id, ref, title, labels, excerpt, category, rank, needsInfo, priority, attempts, updatedAt, threadMatch, pooled }) =>
-      ({ id, ref, title, labels, excerpt, category, rank, needsInfo, priority, updatedAt, ...(threadMatch ? { threadMatch } : {}), ...(attempts ? { attempts } : {}), ...(pooled ? { pooled } : {}) }));
+    r.shortlist = cands.slice(0, n).map(({ id, ref, title, labels, excerpt, category, rank, needsInfo, priority, bug, attempts, updatedAt, threadMatch, pooled }) =>
+      ({ id, ref, title, labels, excerpt, category, rank, needsInfo, priority, bug, updatedAt, ...(threadMatch ? { threadMatch } : {}), ...(attempts ? { attempts } : {}), ...(pooled ? { pooled } : {}) }));
     r.more = Math.max(0, cands.length - n);
     r.sourceSkipped = listed.skipped.length;
     r.labelConflicts = listed.skipped.filter((x) => x.conflict);
@@ -109,7 +115,7 @@ export function buildPlan({ capacity, config, environments, ledger, listOf, cand
 
 // 仅有待办时生成补货切片：待研判候选、需复核的线程命中、池里失效条目或台账对账。查重会改 shortlist，须在其后调用。
 export function skipReasonOf(r) {
-  if (r.shortlist.length || r.deviceReviews?.length || r.poolMissing?.length || r.ledgerStale?.length || r.excluded.some((e) => e.duplicateReview)) return null;
+  if (r.rankReviews?.length || r.shortlist.length || r.deviceReviews?.length || r.poolMissing?.length || r.ledgerStale?.length || r.excluded.some((e) => e.duplicateReview)) return null;
   const count = (re) => r.excluded.filter((e) => re.test(e.reason)).length;
   const parts = [["题库阻塞/待核且来源未更新", r.parked.length], ["在派", count(/台账/)], ["暂缓", count(/defer/)], ["来源跳过", r.sourceSkipped ?? 0]];
   return `无待研判内容：${parts.filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join("，") || "来源无可派问题"}`;
@@ -135,6 +141,7 @@ export function repoBriefOf(plan, repo, { capacity, ledger = [], scripts = SCRIP
     devices: r.devices,
     deviceGaps: r.deviceGaps,
     deviceReviews: r.deviceReviews,
+    rankReviews: r.rankReviews ?? [],
     ...(poolRevision ? { poolRevision } : {}),
     ...(deviceReviewEntries.length ? { deviceReviewEntries } : {}),
     maxAgeHours: s.maxAgeHours,
@@ -204,7 +211,7 @@ export async function refillPlan({ capacity, briefDir, excerpt = 0, connected = 
   const needRepos = refillStatus({
     repos: config.repos, pool: { repos: candidatePool }, envs: capacity.environments ?? [], environments,
     activeIds, multiplier: stock.multiplier, maxAgeHours: stock.maxAgeHours,
-  }).filter((x) => x.deficit > 0 || x.deviceGaps.length).map((x) => x.repo);
+  }).filter((x) => x.capacity > 0 || x.hasFree).map((x) => x.repo);
   const issueScript = join(SCRIPTS, "issue-source.mjs");
   const listedEntries = await pool(needRepos, 4, async (repo) => {
     const { stdout } = await execFileAsync(process.execPath, [issueScript, "list", "--repo", repo, "--excerpt", String(excerpt)], {

@@ -31,17 +31,32 @@ export const threadKey = (environmentId, threadId) => `${environmentId ?? ""}/${
 
 // 同一 kind 的写动作连发计数：重复推进无效时升级为阻塞，而不是每轮重判再发一遍。
 // alive 是本轮快照里仍存在的线程键，其余条目丢弃，状态表不随历史线程膨胀。
-export function recordDecisions(state, decisions, { now = Date.now(), alive = null } = {}) {
+export function recordDecisions(state, decisions, { now = Date.now(), alive = null, started = now, interval = 60 } = {}) {
   const threads = state.threads ??= {};
   for (const d of decisions) {
     const key = threadKey(d.environmentId, d.threadId);
     const prev = threads[key];
     const acted = d.action !== "none";
-    const count = acted ? (prev?.kind === d.kind && prev.count ? prev.count + 1 : 1) : 0;
+    const count = acted ? (prev?.count && prev.kind === d.kind ? prev.count + 1 : 1) : 0;
+    // 改名不应覆盖尚待验证的交付措施。
+    const failed = d.results?.some(r => !r.ok || ["not-started", "unknown", "title-mismatch", "not-settled"].includes(r.verified));
+    const receipts = d.results?.map(r => r.ok ? r.verified ?? "已投递，待验证" : String(r.error || "调用失败").slice(0, 180));
+    if (d.action === "rename" && Date.parse(prev?.recheckAt) > started &&
+        !d.followUp && !d.waitFor && !d.blocker && !d.needsUser && d.recheckMinutes == null) {
+      if (failed) threads[key] = { ...prev, renameReceipts: receipts, recheckAt: new Date(now).toISOString() };
+      continue;
+    }
+    const followUp = d.followUp ?? (d.waitFor || d.blocker || d.needsUser);
+    const minutes = d.recheckMinutes ?? (followUp || d.action === "send" || d.action === "interrupt" ? interval : 0);
     threads[key] = {
+      ...(d.summary ? { summary: d.summary } : {}),
+      ...(d.followUp ? { followUp: d.followUp } : {}),
+      ...(d.blocker ? { blocker: d.blocker } : {}),
+      ...(d.needsUser ? { needsUser: d.needsUser } : {}),
+      ...(receipts?.length ? { receipts } : {}),
       kind: d.kind, action: d.action, at: new Date(now).toISOString(), count,
       ...(d.waitFor ? { waitFor: d.waitFor } : {}),
-      ...(d.recheckMinutes > 0 ? { recheckAt: new Date(now + d.recheckMinutes * 60000).toISOString() } : {}),
+      ...(failed || minutes > 0 ? { recheckAt: new Date(failed ? now : started + minutes * 60000).toISOString() } : {}),
     };
   }
   if (alive) for (const key of Object.keys(threads)) if (!alive.has(key)) delete threads[key];

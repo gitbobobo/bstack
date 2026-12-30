@@ -137,3 +137,15 @@ test("交接支持无序候选目标 candidates，校验重复与已建线 targe
   putHandoff(state, { ...base, candidates: [cand("mini", "A")], targetEnvironmentId: "mini", launchedThreadLink: "t3-thread://v2/mini/t1" });
   assert.deepEqual(state.managedThreads, [{ environmentId: "mini", threadId: "t1" }]);
 });
+
+test("改名跨过复查时间仍保留交付约定，失败单记回执并立即复查", () => {
+  const started = Date.parse("2026-12-01T10:58:00Z");
+  const prev = { followUp: "核验产物", waitFor: "编译", summary: "已启动", receipts: ["running"], recheckAt: "2026-12-01T11:00:00Z" };
+  const state = { threads: { "e/x": prev } };
+  const d = { environmentId: "e", threadId: "x", action: "rename" };
+  recordDecisions(state, [d], { started, now: started + 300000 });
+  assert.deepEqual(state.threads["e/x"], prev);
+  const now = started + 10000;
+  recordDecisions(state, [{ ...d, results: [{ ok: true, verified: "title-mismatch" }] }], { started, now });
+  assert.deepEqual(state.threads["e/x"], { ...prev, renameReceipts: ["title-mismatch"], recheckAt: new Date(now).toISOString() });
+});

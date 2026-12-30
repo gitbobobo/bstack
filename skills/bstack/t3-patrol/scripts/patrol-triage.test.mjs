@@ -164,14 +164,14 @@ test("线程状态表的复查时间只压住持续条件，新变化与全量�
   assert.equal(triageOf(c, { since: null, thresholds, now: NOW, hold }).triage, "hot");
 });
 
-test("已合并未收结受复查时间压住；复查到期只在两轮之间叫醒一次", () => {
+test("已合并未收结受复查时间压住；复查到期持续叫醒到重新研判", () => {
   const merged = { status: "completed", lastMsgAt: ago(600), lastRunEndedAt: ago(600), prs: ["o/r#239:merged(unwatched)"] };
   const hold = { kind: "closeout", waitFor: "来源回报可回收", recheckAt: new Date(NOW + 30 * 60000).toISOString() };
   assert.equal(triageOf(merged, { since, thresholds, now: NOW, hold }).triage, "quiet");
   const quiet = { status: "completed", lastMsgAt: ago(600), lastRunEndedAt: ago(600), prs: [] };
   const due = { ...hold, recheckAt: ago(5) };
   assert.deepEqual(triageOf(quiet, { since: ago(20), thresholds, now: NOW, hold: due }).triageReasons, ["复查到期：来源回报可回收"]);
-  assert.equal(triageOf(quiet, { since: ago(2), thresholds, now: NOW, hold: due }).triage, "quiet", "上一轮已经过了复查时间，不再重复叫醒");
+  assert.equal(triageOf(quiet, { since: ago(2), thresholds, now: NOW, hold: due }).triage, "hot", "经过快照水位不等于已处理");
 });
 
 test("在跑线程优先按实质活动时间 lastActivityAt 判沉默，避免活跃干活被误报", () => {
