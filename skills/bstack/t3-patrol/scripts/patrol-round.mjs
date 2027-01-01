@@ -429,7 +429,7 @@ export function recordRoundProgress(state, snap, decisions, now = Date.now()) {
 
 export function reportOf(snap, decisions, { dispatch = null, pendingHandoffs = null, issueSync = null } = {}) {
   const pending = missedItems(snap, decisions);
-  const lines = [`## 巡检 ${snap.generatedAt}`, "", `派活模型：${PATROL_MODEL.model}（${PATROL_MODEL.options.effort}）｜分诊：${snap.triage?.full ? `全量（${snap.triage.reason}）` : "增量"}`];
+  const lines = [`## 巡检 ${snap.generatedAt}`, "", `派活模型：${PATROL_MODEL.model}（${PATROL_MODEL.options.reasoningEffort}）｜分诊：${snap.triage?.full ? `全量（${snap.triage.reason}）` : "增量"}`];
   for (const e of snap.environments ?? []) {
     lines.push("", `### ${e.alias ?? e.label}`);
     if (e.error) { lines.push(`- 不可读：${e.error}`); continue; }

@@ -4,11 +4,11 @@
 
 ## harness 与特性
 
-- `claudeAgent`：Claude Code 经 CPA 运行 GLM、DeepSeek、GPT，使用原始模型 ID 和 `effort`。Grok 4.7 仅走 Droid。
-- `codex`：gpt-6.3-astra 备用（仅 GPT），`serviceTier` 保 default。
+- `codex-cpa`：Codex CPA 运行 GLM、DeepSeek，使用原始模型 ID 和 `reasoningEffort`（low/high/max，编排固定 high）。Grok 4.7 仅走 Droid。
+- `codex`：gpt-6.3-astra 主入口（仅 GPT），`serviceTier` 保 default。
 - `acpRegistry_devin`：swe-2/opus 主入口，ID 自带档位后缀（`swe-2-high`/`claude-opus-5-5-medium`）。
 - `acpRegistry_factory_droid`：备用，无 SWE-2，需 ≥0.234.0（Factory-AI/factory#9）。
-- 特性：GLM 5.3 Flash 便宜多模态；SWE-2 看图、超长终端弱于 Opus；DeepSeek V4.1 Flash 便宜快弱视觉；GPT-6.3 Astra 固定 medium，顾问专用，依次走 Claude Code、Codex（Droid 未提供 reasoning_effort）；Opus 5.5/Grok 4.7 限额点名（Grok 慢且输出多）；不进 `MODELS` 即禁用（如 GLM 5.3 非 flash 耗 token 无视觉及旧版）。
+- 特性：Codex CPA 的两个 Flash 模型当前只声明文本输入；SWE-2 看图、超长终端弱于 Opus；DeepSeek V4.1 Flash 便宜快弱视觉；GPT-6.3 Astra 固定 medium，顾问专用，走原有 Codex（Droid 未提供 reasoning_effort）；Opus 5.5/Grok 4.7 限额点名（Grok 慢且输出多）；不进 `MODELS` 即禁用（如 GLM 5.3 非 flash 耗 token 无视觉及旧版）。
 
 ## 夹具与更新
 

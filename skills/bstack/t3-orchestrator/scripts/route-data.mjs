@@ -11,8 +11,8 @@
 //   effort   —— 固定思考强度（用户定），route.mjs 按 EFFORT_KEYS 写进对应 harness 的选项名
 //   entries  —— { provider, id, options? }，数组顺序 = harness 优先级；options 只放档位以外的附加选项
 //
-// harness 分工：claudeAgent 经 cpa 调 glm/deepseek/gpt 系，是这些模型的首选入口；
-// swe-2 只走 devin，opus 走 devin/droid；codex（只跑 GPT）与 droid 是备用入口。主代理不查额度，失败就换路。
+// harness 分工：codex-cpa 经 cpa 调 glm/deepseek 系，是这些模型的首选入口；
+// swe-2 只走 devin，opus 走 devin/droid；codex 跑 GPT，droid 是备用入口。主代理不查额度，失败就换路。
 
 export const PROVIDER_RULES = {
   // 一律注入；用户显式指定其他自治级别时按用户说的（check 里 warn）。
@@ -20,9 +20,9 @@ export const PROVIDER_RULES = {
   // 有 fastMode 选项的入口由 route.mjs 按目录选项描述符自动注入 fastMode:false；codex serviceTier 保持 default。
 };
 
-// 各 harness 的思考强度选项名（2026-10-27 按实时目录核对）
+// 各 harness 的思考强度选项名
 export const EFFORT_KEYS = {
-  claudeAgent: "effort",
+  "codex-cpa": "reasoningEffort",
   codex: "reasoningEffort",
   acpRegistry_devin: "thought_level",
   acpRegistry_factory_droid: "reasoning_effort",
@@ -36,7 +36,7 @@ export const MODELS = {
     label: "GLM 5.3 Flash",
     effort: "high",
     entries: [
-      { provider: "claudeAgent", id: "glm-5.3-flash" },
+      { provider: "codex-cpa", id: "glm-5.3-flash" },
       { provider: "acpRegistry_factory_droid", id: "glm-5.3-flash" },
     ],
   },
@@ -48,9 +48,9 @@ export const MODELS = {
   },
   "deepseek-v4.1-flash": {
     label: "DeepSeek V4.1 Flash",
-    effort: "medium",
+    effort: "high",
     entries: [
-      { provider: "claudeAgent", id: "deepseek-v4.1-flash" },
+      { provider: "codex-cpa", id: "deepseek-v4.1-flash" },
       { provider: "acpRegistry_factory_droid", id: "deepseek-v4.1-flash" },
     ],
   },
@@ -58,7 +58,6 @@ export const MODELS = {
     label: "GPT-6.3 Astra",
     effort: "medium",
     entries: [
-      { provider: "claudeAgent", id: "gpt-6.3-astra" },
       { provider: "codex", id: "gpt-6.3-astra" },
     ],
   },

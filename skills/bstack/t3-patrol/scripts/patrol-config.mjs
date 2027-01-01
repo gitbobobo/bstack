@@ -19,9 +19,9 @@ export const ENVIRONMENTS_FILE = "environments.json";
 const OS = ["windows", "macos", "linux"];
 
 export const PATROL_MODEL = Object.freeze({
-  instanceId: "claudeAgent",
+  instanceId: "codex-cpa",
   model: "deepseek-v4.1-flash",
-  options: Object.freeze({ effort: "medium" }),
+  options: Object.freeze({ reasoningEffort: "high" }),
 });
 
 export const configDir = (env = process.env) => env.BSTACK_CONFIG_DIR || join(homedir(), ".config", "bstack");

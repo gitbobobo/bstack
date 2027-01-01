@@ -1,35 +1,20 @@
 {
  "providers": [
   {
-   "providerInstanceId": "claudeAgent",
-   "driverKind": "claudeAgent",
-   "displayName": "Claude Code",
+   "providerInstanceId": "codex-cpa",
+   "driverKind": "codex",
+   "displayName": "Codex CPA",
    "models": [
     {
-     "id": "gpt-6.3-astra",
-     "label": "GPT 6.3 Astra",
-     "options": [
-      {
-       "id": "effort",
-       "values": [
-        "low",
-        "medium",
-        "high"
-       ],
-       "default": "high"
-      }
-     ]
-    },
-    {
      "id": "deepseek-v4.1-flash",
-     "label": "deepseek-v4.1-flash",
+     "label": "DeepSeek V4.1 Flash",
      "options": [
       {
-       "id": "effort",
+       "id": "reasoningEffort",
        "values": [
         "low",
-        "medium",
-        "high"
+        "high",
+        "max"
        ],
        "default": "high"
       }
@@ -37,16 +22,16 @@
     },
     {
      "id": "glm-5.3-flash",
-     "label": "glm-5.3-flash",
+     "label": "GLM 5.3 Flash",
      "options": [
       {
-       "id": "effort",
+       "id": "reasoningEffort",
        "values": [
         "low",
-        "medium",
-        "high"
+        "high",
+        "max"
        ],
-       "default": "high"
+       "default": "max"
       }
      ]
     }

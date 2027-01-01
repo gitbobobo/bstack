@@ -17,7 +17,7 @@
 //
 // capabilities：--caps-file 传 orchestrator_capabilities 的 JSON；mtime 超 30 分钟告警并给「不可派」类判定标过期。
 // 缺省为降级模式：provider 读 ${T3_CACHE_DIR:-~/.t3/caches}/<provider>.json，canRunChildTask 未验证。
-// 额度不在这里判断：claudeAgent 入口由 cpa 自动路由，其余入口失败即换路。
+// 额度不在这里判断：codex-cpa 入口由 cpa 自动路由，其余入口失败即换路。
 
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";

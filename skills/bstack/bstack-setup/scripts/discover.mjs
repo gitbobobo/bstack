@@ -2,7 +2,7 @@
 // 列出已安装技能里带 references/setup.md 的技能，及其在 bstack 配置目录里的状态。
 //
 // 用法：node discover.mjs [--skills-dir <dir>]...
-//   不传 --skills-dir 时扫描本技能所在目录、~/.agents/skills、~/.claude/skills，同名技能取先找到的。
+//   不传 --skills-dir 时扫描本技能所在目录、~/.agents/skills、~/.codex/skills，同名技能取先找到的。
 // 输出 JSON { configDir, skills: [{ name, dir, setup, config, version, state, configVersion?, problem? }] }
 //   state: unconfigured 无配置文件 | configured 已配置 | outdated 配置版本低于 setup.md
 //          | newer 配置版本高于 setup.md（先更新技能）| broken 配置文件无法解析 | invalid setup.md 缺字段
@@ -19,7 +19,7 @@ const SKILL_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
 
 export const configDir = (env = process.env) => env.BSTACK_CONFIG_DIR || join(homedir(), ".config", "bstack");
 
-export const defaultSkillDirs = () => [dirname(SKILL_DIR), join(homedir(), ".agents", "skills"), join(homedir(), ".claude", "skills")];
+export const defaultSkillDirs = () => [dirname(SKILL_DIR), join(homedir(), ".agents", "skills"), join(homedir(), ".codex", "skills")];
 
 export function parseFrontmatter(text) {
   const m = text.replace(/^\uFEFF/, "").match(/^---\r?\n([\s\S]*?)\r?\n---/);

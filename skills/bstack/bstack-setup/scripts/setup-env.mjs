@@ -38,8 +38,7 @@ const OPENCODE_DIR = join(process.env.XDG_CONFIG_HOME || join(HOME, ".config"), 
 const SOURCE = resolve(dirname(fileURLToPath(import.meta.url)), "../rules/AGENTS.md");
 const LEGACY_SOURCE = /[\\/]setup-env[\\/]rules[\\/]AGENTS\.md$/;
 
-// 各 harness 的全局规则文件路径。devin 文档同时会读 ~/.claude/CLAUDE.md，
-// claudeAgent 也读它，一份文件覆盖两家。
+// 各实例的全局规则文件路径。
 const TARGETS = [
   {
     harness: "devin",
@@ -52,9 +51,9 @@ const TARGETS = [
     cli: "codex",
   },
   {
-    harness: "claude / claudeAgent",
-    path: join(HOME, ".claude", "CLAUDE.md"),
-    cli: "claude",
+    harness: "Codex CPA",
+    path: join(HOME, ".codex-cpa", "AGENTS.md"),
+    cli: "codex",
   },
   {
     harness: "opencode",

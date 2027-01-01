@@ -2,10 +2,10 @@
   "version": 1,
   "mode": "dry-run",
   "model": {
-    "instanceId": "claudeAgent",
+    "instanceId": "codex-cpa",
     "model": "glm-5.3-flash",
     "options": {
-      "effort": "medium"
+      "reasoningEffort": "high"
     }
   },
   "runtimeMode": "full-access",

@@ -65,18 +65,18 @@ const opt = (o) => ["--options", JSON.stringify(o)];
 test("check: 清单外组合非点名恒红、用户点名降级 warn", () => {
   fail(["--provider", "codex", "--model", "gpt-6-astra"], "入口清单");
   fail(["--provider", "codex", "--model", "gpt-6.2-sol"], "入口清单");
-  fail(["--provider", "claudeAgent", "--model", "unlisted/glm-5.3-flash"], "入口清单");
-  ok(["--provider", "claudeAgent", "--model", "grok-4.6", "--user-named"]);
+  fail(["--provider", "codex-cpa", "--model", "unlisted/glm-5.3-flash"], "入口清单");
+  ok(["--provider", "codex-cpa", "--model", "grok-4.6", "--user-named"]);
 });
 
 test("check: 快速模式恒红", () => {
-  fail(["--provider", "claudeAgent", "--model", "glm-5.3-flash", ...opt({ effort: "high", fastMode: true })], "fastMode");
+  fail(["--provider", "codex-cpa", "--model", "glm-5.3-flash", ...opt({ reasoningEffort: "high", fastMode: true })], "fastMode");
   fail(["--provider", "codex", "--model", "gpt-6.3-astra", ...opt({ reasoningEffort: "medium", serviceTier: "priority" })], "priority");
   fail(["--provider", "acpRegistry_factory_droid", "--model", "gpt-6-sol-fast", ...opt({ autonomy_level: "auto-high" }), "--user-named"], "-fast");
 });
 
 test("check: 顾问只做 review/design，点名专用模型须 --user-named", () => {
-  const gpt = ["--provider", "claudeAgent", "--model", "gpt-6.3-astra", ...opt({ effort: "medium" })];
+  const gpt = ["--provider", "codex", "--model", "gpt-6.3-astra", ...opt({ reasoningEffort: "medium" })];
   fail([...gpt, "--role", "implementation"], "顾问");
   ok([...gpt, "--role", "review"]);
   ok([...gpt, "--role", "implementation", "--user-named"]);
@@ -90,7 +90,7 @@ test("check: 思考强度固定，缺省或改档都拦", () => {
   fail(swe, "思考强度固定");
   fail([...swe, ...opt({ thought_level: "max" })], "思考强度固定");
   ok([...swe, ...opt({ thought_level: "high" })]);
-  fail(["--provider", "claudeAgent", "--model", "deepseek-v4.1-flash", ...opt({ effort: "high" })], "effort=medium");
+  fail(["--provider", "codex-cpa", "--model", "deepseek-v4.1-flash", ...opt({ reasoningEffort: "medium" })], "reasoningEffort=high");
 });
 
 test("check: droid 选项名与 autonomy_level", () => {
@@ -121,13 +121,13 @@ test("route-data: 两类池（用户定 2026-11-22）与固定档位", () => {
   eq(IMPLEMENTERS, ["glm-5.3-flash", "swe-2", "deepseek-v4.1-flash"]);
   eq(ADVISORS, ["gpt-6.3-astra"]);
   const effort = Object.fromEntries(Object.entries(MODELS).map(([k, m]) => [k, m.effort]));
-  eq(effort, { "glm-5.3-flash": "high", "swe-2": "high", "deepseek-v4.1-flash": "medium", "gpt-6.3-astra": "medium", "opus-5.5": "medium", "grok-4.7": "medium" });
+  eq(effort, { "glm-5.3-flash": "high", "swe-2": "high", "deepseek-v4.1-flash": "high", "gpt-6.3-astra": "medium", "opus-5.5": "medium", "grok-4.7": "medium" });
 });
 
-test("route-data: 首选入口：swe-2 只走 devin，opus 从 devin/droid 选，Grok 走 Droid，CPA 首选 Claude Code", () => {
+test("route-data: 首选入口：swe-2 只走 devin，opus 从 devin/droid 选，Grok 走 Droid，CPA 首选 Codex CPA", () => {
   eq(MODELS["swe-2"].entries.map((e) => e.provider), ["acpRegistry_devin"]);
   eq(MODELS["opus-5.5"].entries.map((e) => e.provider), ["acpRegistry_devin", "acpRegistry_factory_droid"]);
-  for (const [k, m] of Object.entries(MODELS)) if (k !== "swe-2" && k !== "opus-5.5" && k !== "grok-4.7") eq(m.entries[0].provider, "claudeAgent", k);
+  for (const [k, m] of Object.entries(MODELS)) if (k !== "swe-2" && k !== "opus-5.5" && k !== "grok-4.7") eq(m.entries[0].provider, k === "gpt-6.3-astra" ? "codex" : "codex-cpa", k);
 });
 
 test("route-data: 入口不自带档位与 fastMode，档位全部由 effort 注入", () => {
@@ -147,8 +147,8 @@ test("validateOptions / buildOptions", () => {
   const { providers } = loadProviders(CAPS_FILE);
   eq(validateOptions("acpRegistry_devin", "swe-2-high", { thought_level: "low" }, providers).length, 1);
   eq(buildOptions("glm-5.3-flash", MODELS["glm-5.3-flash"].entries[1], providers), { reasoning_effort: "high", autonomy_level: "auto-high" });
-  eq(buildOptions("gpt-6.3-astra", MODELS["gpt-6.3-astra"].entries[0], providers), { effort: "medium" });
-  eq(buildOptions("gpt-6.3-astra", MODELS["gpt-6.3-astra"].entries[1], providers), { reasoningEffort: "medium" });
+  eq(buildOptions("deepseek-v4.1-flash", MODELS["deepseek-v4.1-flash"].entries[0], providers), { reasoningEffort: "high" });
+  eq(buildOptions("gpt-6.3-astra", MODELS["gpt-6.3-astra"].entries[0], providers), { reasoningEffort: "medium" });
   eq(validateOptions("codex", "gpt-6.3-astra", { reasoningEffort: "invalid" }, providers).length, 1);
 });
 
@@ -157,9 +157,9 @@ test("validateOptions / buildOptions", () => {
 const ids = (s) => s.map((i) => `${i.entry.provider}/${i.entry.id}`);
 
 test("expandRoute: 先排各模型首选入口，再排备用 harness；advisor 用尽顾问后递补实现池", () => {
-  const impl = ["claudeAgent/glm-5.3-flash", "acpRegistry_devin/swe-2-high", "claudeAgent/deepseek-v4.1-flash", "acpRegistry_factory_droid/glm-5.3-flash", "acpRegistry_factory_droid/deepseek-v4.1-flash"];
+  const impl = ["codex-cpa/glm-5.3-flash", "acpRegistry_devin/swe-2-high", "codex-cpa/deepseek-v4.1-flash", "acpRegistry_factory_droid/glm-5.3-flash", "acpRegistry_factory_droid/deepseek-v4.1-flash"];
   eq(ids(expandRoute("impl")), impl);
-  eq(ids(expandRoute("advisor")), ["claudeAgent/gpt-6.3-astra", "codex/gpt-6.3-astra", ...impl]);
+  eq(ids(expandRoute("advisor")), ["codex/gpt-6.3-astra", ...impl]);
   eq([...new Set(expandRoute("advisor").map((i) => i.via))], ["advisor", "fallback"]);
   for (const k of ["impl", "advisor"]) eq(expandRoute(k).some((i) => ["opus-5.5", "grok-4.7"].includes(i.modelKey)), false, k);
 });
@@ -167,41 +167,41 @@ test("expandRoute: 先排各模型首选入口，再排备用 harness；advisor 
 // ============ impl / advisor ============
 
 test("impl/advisor: 首选与 --exclude 递补", () => {
-  eq(pickOf(select(["impl"])), "claudeAgent/glm-5.3-flash");
-  eq(pickOf(select(["advisor"])), "claudeAgent/gpt-6.3-astra");
-  eq(pickOf(select(["impl", "--exclude", "claudeAgent/glm-5.3-flash"])), "acpRegistry_devin/swe-2-high");
-  eq(pickOf(select(["advisor", "--exclude", "claudeAgent/gpt-6.3-astra"])), "codex/gpt-6.3-astra");
+  eq(pickOf(select(["impl"])), "codex-cpa/glm-5.3-flash");
+  eq(pickOf(select(["advisor"])), "codex/gpt-6.3-astra");
+  eq(pickOf(select(["impl", "--exclude", "codex-cpa/glm-5.3-flash"])), "acpRegistry_devin/swe-2-high");
+  eq(pickOf(select(["advisor", "--exclude", "codex/gpt-6.3-astra"])), "codex-cpa/glm-5.3-flash");
 });
 
 test("advisor: --exclude-model 排除顾问后从实现池递补，且不计入换路次数", () => {
   const r = select(["advisor", "--exclude-model", "gpt-6.3-astra"]);
-  eq(pickOf(r), "claudeAgent/glm-5.3-flash");
+  eq(pickOf(r), "codex-cpa/glm-5.3-flash");
   if (!r.stdout.includes("取自实现池")) throw new Error(r.stdout);
-  const out = JSON.parse(select(["advisor", "--exclude-model", "claudeAgent/gpt-6.3-astra", "--json"]).stdout);
+  const out = JSON.parse(select(["advisor", "--exclude-model", "codex/gpt-6.3-astra", "--json"]).stdout);
   eq([out.pick.modelKey, out.attempt], ["glm-5.3-flash", 1]);
   eq(select(["advisor", "--exclude-model", "nope"]).status, 2);
 });
 
-test("impl: claudeAgent 不可派时落到其他 harness，跳过原因只列 PICK 之前的", () => {
+test("impl: codex-cpa 不可派时落到其他 harness，跳过原因只列 PICK 之前的", () => {
   const r = select(["impl"], (d) => {
-    const p = d.providers.find((x) => x.providerInstanceId === "claudeAgent");
+    const p = d.providers.find((x) => x.providerInstanceId === "codex-cpa");
     p.canRunChildTask = false;
-    p.constraints = ["Claude Code is disabled"];
+    p.constraints = ["Codex CPA is disabled"];
   });
   eq(pickOf(r), "acpRegistry_devin/swe-2-high");
   eq(r.stdout.match(/^SKIPPED /gm).length, 1, r.stdout);
-  if (!r.stdout.includes("Claude Code is disabled")) throw new Error(r.stdout);
+  if (!r.stdout.includes("Codex CPA is disabled")) throw new Error(r.stdout);
 });
 
-test("advisor: --exclude-provider claudeAgent 计一次尝试", () => {
-  const out = JSON.parse(select(["advisor", "--exclude-provider", "claudeAgent", "--json"]).stdout);
+test("advisor: --exclude-provider codex-cpa 计一次尝试", () => {
+  const out = JSON.parse(select(["advisor", "--exclude-provider", "codex-cpa", "--json"]).stdout);
   eq(out.pick.target.providerInstanceId, "codex");
   eq(out.attempt, 2);
-  eq([out.pick, ...out.next].some((p) => p.target.providerInstanceId === "claudeAgent"), false);
+  eq([out.pick, ...out.next].some((p) => p.target.providerInstanceId === "codex-cpa"), false);
 });
 
 test("impl: caps 文件超 30 分钟告警并标注过期", () => {
-  const f = fixture((d) => (d.providers.find((x) => x.providerInstanceId === "claudeAgent").canRunChildTask = false));
+  const f = fixture((d) => (d.providers.find((x) => x.providerInstanceId === "codex-cpa").canRunChildTask = false));
   try {
     const old = (Date.now() - 2 * 3600e3) / 1000;
     utimesSync(f.caps, old, old);
@@ -219,16 +219,16 @@ test("impl: 超过 4 次尝试上限退出 1；旧 select 用法退出 2", () =>
   eq(run(["select", "--task", "general"]).status, 2);
 });
 
-test("impl: 无 caps-file 时读取 Claude Code 缓存并告警", () => {
+test("impl: 无 caps-file 时读取 Codex CPA 缓存并告警", () => {
   const dir = mkdtempSync(join(tmpdir(), "route-cache-"));
   try {
     const env = { ...process.env, T3_CACHE_DIR: dir };
-    const file = join(dir, "claudeAgent.json");
+    const file = join(dir, "codex-cpa.json");
     const cache = { enabled: true, status: "ready", auth: { status: "authenticated" },
-      models: [{ slug: "glm-5.3-flash", capabilities: { optionDescriptors: [{ id: "effort", values: ["high"] }] } }] };
+      models: [{ slug: "glm-5.3-flash", capabilities: { optionDescriptors: [{ id: "reasoningEffort", values: ["high"] }] } }] };
     writeFileSync(file, JSON.stringify(cache));
     const r = run(["impl"], { env });
-    eq(pickOf(r), "claudeAgent/glm-5.3-flash");
+    eq(pickOf(r), "codex-cpa/glm-5.3-flash");
     if (!r.stdout.includes("降级模式")) throw new Error(r.stdout);
     writeFileSync(file, JSON.stringify({ ...cache, enabled: false }));
     eq(run(["impl"], { env }).status, 1);

@@ -11,10 +11,10 @@ description: T3 Code 多 harness 编排。复杂实现或处理 issue 时使用�
 - **仅三种问用户**：必改用户可见行为/文案/语义且无文档依据（可选改记独立建议）；不可逆越权动作（合 PR/删数据）；换路达上限。
 
 ## 选模型与开工
-1. `orchestrator_capabilities` 解包落 `C=/tmp/t3-caps.json`。Claude Code 的 CPA 模型按原始 ID 匹配。目录截断或点名模型缺失时按完整 ID 补查。缺工具用 `t3-code` `acp-mcp-call`；定实现、独立审查与唯一最终验证负责人（默认自己；交接先停旧检查）。
+1. `orchestrator_capabilities` 解包落 `C=/tmp/t3-caps.json`。Codex CPA 的 模型按原始 ID 匹配。目录截断或点名模型缺失时按完整 ID 补查。缺工具用 `t3-code` `acp-mcp-call`；定实现、独立审查与唯一最终验证负责人（默认自己；交接先停旧检查）。
 2. 两池固定思考强度（清单见 `route.mjs table` / `scripts/route-data.mjs`），`target` 一律取 `R=<技能目录>/scripts/route.mjs`：
    `node $R impl|advisor --caps-file $C`（`impl` 非顾问，`advisor` 审查/咨询、不足递补）；点名 `named <模型> [--provider <id>]`（清单外先 `check --provider <id> --model <id> --options '<json>' --user-named`）。`PICK` JSON 作 `target`，`NEXT`/`SKIPPED` 查换路。
-3. 换路 `--exclude <provider/model>`；claudeAgent 多模型不通 `--exclude-provider claudeAgent`；第二审查者 `--exclude-model <上个模型>`（不计换路）。`WARN 降级模式`/过期重落 `$C`；exit 1 停并列错误。
+3. 换路 `--exclude <provider/model>`；codex-cpa 多模型不通 `--exclude-provider codex-cpa`；第二审查者 `--exclude-model <上个模型>`（不计换路）。`WARN 降级模式`/过期重落 `$C`；exit 1 停并列错误。
 
 ## 派活
 - 只读调研和审查优先共享已有检出，审 PR 用固定 SHA 读取 Git 对象。要改代码、编译或隔离验证时才另建工作树，记录线程、仓库、路径和分支。收尾保留活跃绑定目录，终结后由维护任务复核。
