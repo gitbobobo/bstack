@@ -23,6 +23,7 @@ import { isSettle, runCalls, watchAll } from "./patrol-batch.mjs";
 import { inspectMaintenance } from "./patrol-maintenance.mjs";
 import { PATROL_MODEL } from "./patrol-config.mjs";
 import { deviceCheckLocal, deviceToolName, prEvidence, threadEvidence } from "./patrol-evidence.mjs";
+import { startRefill, readRound, requireRefillReceipt } from "./patrol-refill.mjs";
 import { runSnapshot } from "./patrol-snapshot.mjs";
 import { prGateFailed } from "./patrol-triage.mjs";
 import { commitRound, loadState, managedKeys, putHandoff, recordDecisions, resolveHandoff, saveState, threadKey } from "./patrol-state.mjs";
@@ -455,6 +456,13 @@ export function reportOf(snap, decisions, { dispatch = null, pendingHandoffs = n
   if (dispatch) {
     lines.push("", "### 本轮派活");
     if (dispatch.skipped) lines.push(`- 未派：${dispatch.skipped}`);
+    for (const x of dispatch.refillCheck?.reviewed ?? []) {
+      lines.push(`- 已续查 ${x.ref}（${x.state}）：${x.reason}｜依据：${x.evidence.join("、")}｜下一步：${x.nextCheck}`);
+    }
+    if (dispatch.refillCheck?.status === "cutoff") {
+      lines.push(`- 补货未完成（已到出队预留时间 ${dispatch.refillCheck.cutoff}）：` +
+        dispatch.refillCheck.remaining.map(x => `${x.ref}（${x.devices.join("/")}）：${x.nextCheck}`).join("；"));
+    }
     for (const h of dispatch.handoffs ?? []) lines.push(`- 交接 ${h.source} → ${h.target ?? "—"}：${h.link ?? h.blocked ?? h.error ?? ""}`);
     for (const l of dispatch.launched ?? []) lines.push(`- ${l.ref ?? l.title} → ${l.device}：${l.link ?? ""}${l.pending ? "（工作树准备中）" : ""}${l.error ? `失败：${l.error}` : ""}${l.planned ? "（dry-run 未执行）" : ""}`);
     for (const d of dispatch.dropped ?? []) lines.push(`- 移出题库 ${d.ref}：${d.reason}`);
@@ -506,13 +514,21 @@ export async function syncClosedIssues({ loadConfigFn = null, runIssue = null, p
 }
 
 async function dispatchStatus(snap, dir) {
+  const { readPool } = await import(join(DISPATCH, "candidate-pool.mjs"));
+  const disabled = reason => {
+    const dispatch = { enabled: false, reason };
+    startRefill(dir, snap, dispatch, readPool);
+    return dispatch;
+  };
   const { loadConfig } = await import(join(DISPATCH, "dispatch-config.mjs"));
   const { config, errors, warnings } = loadConfig();
-  if (errors.length) return { enabled: false, reason: errors.join("；") };
+  if (errors.length) return disabled(errors.join("；"));
   const { existsSync } = await import("node:fs");
   const { configDir } = await import("./patrol-config.mjs");
-  if (config.mode === "off" || !config.repos.length) return { enabled: false, reason: config.mode === "off" ? "mode 为 off" : "repos 为空" };
-  if (existsSync(join(configDir(), "PAUSE"))) return { enabled: false, reason: "PAUSE 存在" };
+  if (config.mode === "off" || !config.repos.length) return disabled(config.mode === "off" ? "mode 为 off" : "repos 为空");
+  if (existsSync(join(configDir(), "PAUSE"))) return disabled("PAUSE 存在");
+  const round = startRefill(dir, snap, { enabled: true }, readPool);
+  if (round.error) return { enabled: true, refillError: round.error };
   const { slotsOf } = await import(join(DISPATCH, "dispatch-queue.mjs"));
   const free = [...slotsOf(snap).values()].filter((s) => s.free > 0).map((s) => ({ device: s.alias, pool: s.pool, free: s.free }));
   const { refillPlan } = await import(join(DISPATCH, "dispatch-plan.mjs"));
@@ -525,7 +541,7 @@ async function dispatchStatus(snap, dir) {
       ...(plan.warnings ? { refillWarnings: plan.warnings } : {}),
     };
   } catch (e) {
-    return { enabled: true, mode: config.mode, free, refillError: e.message };
+    return { enabled: true, mode: config.mode, free, refillError: e.message, pending: round.checkpoints };
   }
 }
 
@@ -681,15 +697,17 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
       }
       validateMaintenance(snap, decisions);
       requireReceipts(decisions);
+      const dispatchFile = opt("dispatch");
+      const dispatch = dispatchFile ? readJson(dispatchFile) : null;
+      const skipped = requireRefillReceipt(dir, readRound(dir, snap), dispatch, opt("skip-dispatch"));
       recordRoundProgress(state, snap, decisions);
       commitRound(state, snap);
       saveState(state);
-      const dispatchFile = opt("dispatch");
       const issueSyncFile = join(dir, "issue-sync.json");
       const issueSync = existsSync(issueSyncFile) ? readJson(issueSyncFile) : null;
-      process.stdout.write(reportOf(snap, decisions, { dispatch: dispatchFile ? readJson(dispatchFile) : null, pendingHandoffs: state.pendingHandoffs, issueSync }));
+      process.stdout.write(reportOf(snap, decisions, { dispatch: dispatch ?? { skipped }, pendingHandoffs: state.pendingHandoffs, issueSync }));
     } else {
-      console.error("用法：node patrol-round.mjs start --self <id> | review <judge 输出…> | run | finish [--dispatch <文件>]  （均可加 --dir）");
+      console.error("用法：node patrol-round.mjs start --self <id> | review <judge 输出…> | run | finish [--dispatch <文件> | --skip-dispatch capacity|failure]  （均可加 --dir）");
       process.exitCode = 2;
     }
   } catch (e) {

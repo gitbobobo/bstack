@@ -41,15 +41,23 @@
 中断后按原目录核 `results` 与目标活动。已送达补录回执，投递不明记失败留查。只对确认未执行且已补救的项置 `results[i]=null` 重跑一次，保留调用顺序和成功回执，不重做 review。每条调用有回执再派活。区分有 messageId 或 runId 的投递、running 的启动和有产物证据的完成。
 
 ## 5. 补货、派活与 6. 记账汇报
-派活启用时，主代理按 [补货](../../t3-dispatch/SKILL.md#2-补货) 逐仓处理 `dispatch.refill[].brief`，开局满载的仓也核新 Bug，清单失败先补查。预留容量复核、出队和记账时间，余时不足即停，报告已入库结果、跳过原因、失败和续查断点。补货未完成仍按现有题库走下列流程。
+派活启用时，主代理按 [补货](../../t3-dispatch/SKILL.md#2-补货) 逐仓处理 `dispatch.refill[].brief`，开局满载的仓也核新 Bug，清单失败先补查。预留容量复核、出队和记账时间，余时不足即停，报告已入库结果、跳过原因、失败和续查断点。开局的 10% 只限制首次续查，第 5 步继续处理所有可能补足余位的断点。
 
 有同档调序时，按[出队](../../t3-dispatch/SKILL.md#3-出队)将清单写入本轮 `$DIR/order.json`，出队时带上 `--order "$DIR/order.json"`。
 
-`dispatch.enabled` 假或固定模型额度未恢复→暂缓建线记原因，直跑 finish（无 `--dispatch`）。否则分步执行，每步核对回执后再继续。
+`dispatch.enabled` 假时直接 finish。固定模型额度未恢复或题库读取故障时按第 4 步提交失败回执。其他情况逐步核对回执。
 
 1. 刷新容量。运行 `node <P>/patrol-snapshot.mjs --capacity-only --self "${SELF:?}" > "${DIR:?}/capacity.json"`。
 2. **出队前读回容量文件**。仅当命令成功、JSON 有效、`unreachable`、`environmentsFile.missing/unlisted/errors` 和 `config.errors` 均为空，且 `environments` 非空、逐一覆盖全部配置环境、每项无 `error` 且有有效 `capacity`，才执行第 3 步。否则报告缺口并直接执行第 4 步。退出码 0 本身不能证明环境齐全。
-3. 运行 `node <t3-dispatch>/scripts/dispatch-queue.mjs --capacity "$DIR/capacity.json" --patrol > "$DIR/dispatch.json"`，有调序清单时追加上述 `--order` 参数。出队异常先核回执，不盲重发。
-4. 运行 `node <P>/patrol-round.mjs finish --dir "$DIR" > "$DIR/report.md"`。仅当本轮已执行出队且结果为有效 JSON 时追加 `--dispatch "$DIR/dispatch.json"`。
+3. 运行 `node <t3-dispatch>/scripts/dispatch-queue.mjs --capacity "$DIR/capacity.json" --patrol --dir "$DIR" > "$DIR/dispatch.json"`，有调序清单时追加上述 `--order` 参数。**退出码 3** 表示尚未认领、交接或建线，按下方[续查检查](#续查检查)补查。其他异常先核回执，不盲重发。
+4. 运行 `node <P>/patrol-round.mjs finish --dir "$DIR" > "$DIR/report.md"`。有出队回执就追加 `--dispatch "$DIR/dispatch.json"`。容量快照显示核验失败时传 `--skip-dispatch capacity`。模型额度或工具故障导致无法出队时，将真实失败回执摘要 `{kind:"quota"|"tool",at,error,evidenceRef}` 写入 `$DIR/dispatch-failure.json` 并传 `--skip-dispatch failure`。at 用 ISO 时间，evidenceRef 指向脱敏证据。已有 retry 时只接受此后发生的故障。
 
 按 [出队结果](../../t3-dispatch/SKILL.md#出队结果) 转述 idle.reason（分列交接等待与新题未派）与 deviceGaps。以 `$DIR/report.md` 回复：「需要你决定」写缺输入/选项/默认/依据；「阻塞」写证据/补救/下责任方/可观察恢复条件（仅需用户操作移「需要你决定」）；照实留未测/豁免/审查者缺席/仅启动。核对回执：交接/派出有 link/回读/错误，余池有原因，finish 生成本轮 generatedAt 并推进 snapshotAt。
+
+### 续查检查
+
+`start` 在拉取来源前将本地题库全部待核项写入 `$DIR/refill-check.json`，容量文件和出队回执保存在同一目录。出队按最新容量扣除交接和计划派发，仍有派活额度和适配余位时核对题库。
+
+- `refillCheck.status=retry`：按 `remaining[].reason` 逐项执行 nextCheck。来源复核失败且无法恢复时退回 pending，补记失败证据。原待核项确需移除时将回执数组 `[{repo,id,checkedAt,reason,evidenceRefs}]` 存到 `$DIR/refill-removals.json`，按[续查待核项](../../t3-dispatch/references/refill.md#续查待核项)写回，回到第 1 步刷新容量。此时不能记账。遇外部阻碍核实后写证据，继续下一项，不等时限。
+- `cutoff`：距本轮结束已不足 5 分钟（短周期最多预留周期的 20%），脚本已放行现有计划。报告截止时间和剩余断点。
+- `complete`：仅开局待核项通过余位检查，仍需核新题与本轮转待核项。按实际回执核对失败、转重核和新出现的空位，保留断点。与 `cutoff` 一样，按已执行出队处理，不重复派发。

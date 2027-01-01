@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { consumed, freshnessOf, idleOf, launchHandoff, launchOf, queuePlan } from "./dispatch-queue.mjs";
+import { consumed, freshnessOf, idleOf, launchHandoff, launchOf, queuePlan, refillCheck } from "./dispatch-queue.mjs";
 
 import { putHandoff, resolveHandoff } from "../../t3-patrol/scripts/patrol-state.mjs";
 
@@ -73,7 +73,10 @@ test("巡检出队固定用 DeepSeek medium，独立出队保留派活配置", (
   const model = { instanceId: "claudeAgent", model: "test-model" };
   writeFileSync(join(dir, "t3-dispatch.json"), JSON.stringify({ mode: "auto", model, repos: [{ repo: MUS, source: "fast-ship" }] }));
   const capacity = join(dir, "capacity.json");
-  writeFileSync(capacity, JSON.stringify({ environments: [] }));
+  const generatedAt = new Date().toISOString();
+  writeFileSync(capacity, JSON.stringify({ generatedAt, config: { schedule: { everyMinutes: 60 } }, environments: [] }));
+  writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ generatedAt }));
+  writeFileSync(join(dir, "refill-check.json"), JSON.stringify({ generatedAt, checkpoints: [] }));
   const run = (...args) => {
     const script = fileURLToPath(new URL("./dispatch-queue.mjs", import.meta.url));
     const result = spawnSync(process.execPath, [script, "--capacity", capacity, "--dry-run", ...args], {
@@ -82,7 +85,7 @@ test("巡检出队固定用 DeepSeek medium，独立出队保留派活配置", (
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout).modelSelection;
   };
-  assert.deepEqual(run("--patrol"), { instanceId: "claudeAgent", model: "deepseek-v4.1-flash", options: { effort: "medium" } });
+  assert.deepEqual(run("--patrol", "--dir", dir), { instanceId: "claudeAgent", model: "deepseek-v4.1-flash", options: { effort: "medium" } });
   assert.equal(run("--user").model, model.model);
 });
 
@@ -301,4 +304,118 @@ test("多平台 Bug 保护独占 Bug 的最后一席，不受另一端标优功�
   const picks = free => plan({ capacity: { environments: [env("e-pc", [free, 0]), env("e-mini", [1, 0])] }, pool }).picks.map(p => [p.entry.id, p.alias]);
   assert.deepEqual(picks(1), [["both", "mini"], ["pc", "pc"]]);
   assert.deepEqual(picks(2), [["both", "pc"], ["pc", "pc"], ["a", "mini"]]);
+});
+
+test("续查按交接和派活后的余位核验，受仓库设备、派活额度和实际截止时间约束", () => {
+  const capacity = { generatedAt: new Date(NOW).toISOString(), config: { schedule: { everyMinutes: 60 } },
+    environments: [env("e-pc", [2, 1]), env("e-mini", [0, 1])] };
+  const pending = entry("old", { state: "pending", deferredBy: "evidence" });
+  const round = { generatedAt: capacity.generatedAt, checkpoints: [{ repo: MUS, ...pending }] };
+  const check = (extra = {}, now = NOW) => {
+    const input = { capacity, config, environments, pool: { repos: { [MUS]: [pending, entry("ready")] } }, ...extra };
+    return refillCheck({ round, ...input, plan: plan(input), now });
+  };
+  assert.equal(check().status, "retry");
+  assert.equal(check({ handoffs: [relay("1", "交接")] }).status, "complete");
+  assert.equal(check({ config: { ...config, limits: { perRun: 1, perDay: 0 } } }).status, "complete");
+  assert.equal(check({ config: { ...config, repos: [{ repo: MUS, devices: ["mini"] }] } }).status, "complete");
+  assert.equal(check({}, NOW + 55 * 60000 - 1).status, "retry");
+  assert.equal(check({}, NOW + 55 * 60000).status, "cutoff");
+  assert.throws(() => check({ capacity: { ...capacity, generatedAt: "2020-01-01" } }), /早于开局/);
+});
+
+test("巡检漏查拒绝出队和记账，补齐本轮证据后可重试，未占用其他池", t => {
+  const dir = mkdtempSync(join(tmpdir(), "patrol-refill-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "state"));
+  const write = (file, data) => writeFileSync(join(dir, file), JSON.stringify(data));
+  const pending = entry("2590", { state: "pending", deferredBy: "evidence" });
+  const full = { ...pending, id: "2591", ref: "INT-2591", devices: ["mini"] };
+  const generatedAt = new Date(Date.now() - 240000).toISOString();
+  const capacity = { generatedAt, config: { schedule: { everyMinutes: 60 } },
+    environments: [env("e-pc", [1, 1]), env("e-mini", [0, 1])] };
+  write("capacity.json", capacity);
+  write("snapshot.json", capacity);
+  write("environments.json", { environments });
+  write("t3-dispatch.json", { mode: "auto", repos: [{ repo: MUS, source: "fast-ship" }] });
+  write("refill-check.json", { generatedAt, checkpoints: [pending, full].map(e => ({ ...e, repo: MUS })) });
+  const run = (file, ...args) => spawnSync(process.execPath, [fileURLToPath(new URL(file, import.meta.url)), ...args],
+    { env: { ...process.env, BSTACK_CONFIG_DIR: dir }, encoding: "utf8" });
+  const queue = patch => {
+    write("state/t3-dispatch-candidates.json", { version: 1, repos: { [MUS]: [{ ...pending, ...patch }, full] } });
+    const result = run("./dispatch-queue.mjs", "--capacity", join(dir, "capacity.json"), "--patrol", "--dir", dir, "--dry-run");
+    writeFileSync(join(dir, "dispatch.json"), result.stdout);
+    return result;
+  };
+  const finish = () => run("../../t3-patrol/scripts/patrol-round.mjs", "finish", "--dir", dir, "--dispatch", join(dir, "dispatch.json"));
+  const noBaseline = run("./dispatch-queue.mjs", "--capacity", join(dir, "capacity.json"), "--patrol", "--dir", join(dir, "state"), "--dry-run");
+  assert.notEqual(noBaseline.status, 0);
+  assert.match(noBaseline.stderr, /refill-check/);
+  const first = queue({});
+  assert.equal(first.status, 3, first.stderr);
+  assert.deepEqual(JSON.parse(first.stdout).refillCheck.remaining.map(x => x.ref), ["INT-2590"]);
+  assert.match(finish().stderr, /续查未通过/);
+  const skip = arg => run("../../t3-patrol/scripts/patrol-round.mjs", "finish", "--dir", dir, "--skip-dispatch", arg);
+  assert.equal(skip("额度：x").status, 1);
+  assert.equal(skip("capacity").status, 1);
+  assert.equal(existsSync(join(dir, "state/t3-patrol.json")), false);
+  const checkedAt = new Date().toISOString();
+  assert.equal(queue({ checkedAt }).status, 3);
+  assert.equal(queue({ checkedAt, evidenceRefs: [" e "] }).status, 3);
+  assert.equal(queue({ evidenceRefs: ["新证据"] }).status, 3);
+  const retry = queue({ checkedAt, evidenceRefs: ["本轮查重回执"] });
+  assert.equal(retry.status, 0, retry.stderr);
+  const done = finish();
+  assert.equal(done.status, 0, done.stderr);
+  assert.match(done.stdout, /已续查 INT-2590.*本轮查重回执/);
+  assert.ok(existsSync(join(dir, "state/t3-patrol.json")));
+});
+
+test("开局待核改为就绪、复核失败或无依据移除，都不能占用续查回执", () => {
+  const generatedAt = new Date(NOW - 60000).toISOString();
+  const capacity = { generatedAt, config: { schedule: { everyMinutes: 60 } }, environments: [env("e-pc", [2, 1])] };
+  const old = { ...entry("old"), state: "pending", repo: MUS };
+  const round = { generatedAt, checkpoints: [old] };
+  const check = (entries, result = { ok: true }, removals = []) => {
+    const input = { capacity, config, environments, pool: { repos: { [MUS]: entries } }, check: () => result };
+    return refillCheck({ ...input, round, plan: plan(input), now: NOW, removals });
+  };
+  const ready = [entry("old")];
+  assert.equal(check(ready).status, "complete");
+  assert.equal(check(ready, { drop: "已关闭" }).status, "complete");
+  assert.equal(check(ready, { error: "来源复核失败" }).status, "retry");
+  assert.equal(check(ready, { recheck: "更新" }).remaining[0].reason, "更新");
+  assert.equal(check([entry("old", { checkedAt: "2020-01-01" })]).status, "retry");
+  assert.equal(check([]).status, "retry");
+  assert.equal(check([], {}, [{ ...old, checkedAt: generatedAt, evidenceRefs: ["来源已关闭"] }]).status, "complete");
+});
+
+test("收窄到满载设备，核实依据后放行就绪项，不能只靠移除空闲设备跳过续查", () => {
+  const generatedAt = new Date(NOW).toISOString();
+  const capacity = { generatedAt, config: { schedule: { everyMinutes: 60 } },
+    environments: [env("e-pc", [1, 0]), env("e-mini", [0, 0])] };
+  const old = entry("old", { repo: MUS, state: "pending", devices: ["pc", "mini"] });
+  const round = { generatedAt, checkpoints: [old] };
+  const check = extra => {
+    const current = entry("old", { devices: ["mini"], checkedAt: generatedAt, ...extra });
+    const input = { capacity, config, environments, pool: { repos: { [MUS]: [current] } } };
+    return refillCheck({ ...input, round, plan: plan(input), now: NOW });
+  };
+  assert.equal(check({}).status, "retry");
+  assert.equal(check({ state: "pending" }).status, "retry");
+  const verified = check({ evidenceRefs: ["仓库分工核实只支持 mini"] });
+  assert.equal(verified.status, "complete");
+  assert.equal(verified.reviewed[0].state, "ready");
+});
+
+test("待核项扩展到空闲设备后按最新设备范围检查", () => {
+  const generatedAt = new Date(NOW).toISOString();
+  const capacity = { generatedAt, config: { schedule: { everyMinutes: 60 } },
+    environments: [env("e-pc", [1, 0]), env("e-mini", [0, 0])] };
+  const old = entry("old", { repo: MUS, state: "pending", devices: ["mini"] });
+  const round = { generatedAt, checkpoints: [old] };
+  const pool = { repos: { [MUS]: [{ ...old, devices: ["mini", "pc"] }] } };
+  const result = refillCheck({ capacity, config, environments, pool, round, plan: plan({ capacity, pool }), now: NOW });
+  assert.equal(result.status, "retry");
+  assert.deepEqual(result.remaining[0].devices, ["pc"]);
 });

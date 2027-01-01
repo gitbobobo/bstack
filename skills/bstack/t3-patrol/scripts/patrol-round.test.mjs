@@ -448,3 +448,29 @@ test("未确认 PR 归属时，维护恢复仍要复核故障 run", async () => 
   await refreshRecovery(s, d, read("r1"));
   await assert.rejects(refreshRecovery(s, d, read("r2")), /证据已变化/);
 });
+
+test("本地基线不依赖来源，retry 后只有新失败回执可跳过", async t => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { startRefill, readRound, requireRefillReceipt } = await import("./patrol-refill.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "refill-receipt-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const write = (name, data) => writeFileSync(join(dir, name), JSON.stringify(data));
+  const snap = { generatedAt: "2026-11-01T00:00:00Z" };
+  const pending = { state: "pending", id: "a" };
+  startRefill(dir, snap, { enabled: true }, () => ({ state: { repos: { a: [pending], b: [pending] } } }));
+  const round = readRound(dir, snap);
+  assert.deepEqual(round.checkpoints.map(c => c.repo), ["a", "b"]);
+  assert.throws(() => readRound(dir, { generatedAt: "2026-10-31" }));
+  const at = Date.parse(snap.generatedAt) + 1000;
+  write("refill-retry.json", { ...snap, at });
+  const skip = kind => requireRefillReceipt(dir, round, null, kind, at + 5000);
+  const failure = { kind: "quota", error: "额度耗尽", evidenceRef: "run-1", at: snap.generatedAt };
+  write("dispatch-failure.json", failure);
+  assert.throws(() => skip("failure"));
+  const fresh = new Date(at + 500).toISOString();
+  write("dispatch-failure.json", { ...failure, at: fresh });
+  assert.match(skip("failure"), /run-1/);
+  write("capacity.json", { generatedAt: fresh, unreachable: ["pc"] });
+  assert.match(skip("capacity"), /pc/);
+});

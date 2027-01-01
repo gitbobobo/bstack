@@ -34,7 +34,7 @@ T3 Code 多 harness 编排：从实现/顾问两类固定档位的模型池选 h
 
 ### t3-patrol
 
-Pi 巡检线程主动续查待核任务并跨环境派活，接管已建 PR 的实现线程（含用户手建线程），跟进审查、合并与结案。[SKILL.md](skills/bstack/t3-patrol/SKILL.md)
+Pi 巡检线程按设备余位核验待核任务的续查结果，跨环境派活，接管已建 PR 的实现线程（含用户手建线程），跟进审查、合并与结案。[SKILL.md](skills/bstack/t3-patrol/SKILL.md)
 
 ### t3-dispatch
 

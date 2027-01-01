@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 出队派活：按快照的实际空位，先建待交接线程，再按题库顺序弹出 ready 题目建线。可用本轮优先清单调整顺序。
 //
-// 用法：node dispatch-queue.mjs --capacity <快照> [--order <优先清单>] [--patrol | --user] [--dry-run]
+// 用法：node dispatch-queue.mjs --capacity <快照> [--order <优先清单>] [--patrol --dir <本轮目录> | --user] [--dry-run]
 // 快照可以是完整快照或 --capacity-only；--patrol 用巡检固定模型，否则用 t3-dispatch 配置的 model。
 // --user 表示用户当面要求派活：跳过 mode 与 PAUSE 闸，perRun 仍封顶。
 // 顺序：
@@ -12,9 +12,9 @@
 //      弹出前复核来源：已关闭、出了 PR、离开准入状态或加了暂缓标签的移出题库，正文有更新的改回 pending 待重核，都不占空位。
 //   4. 派出复用 dispatch-launch（查重、认领、建线、记账、回读）；派出、已有线程或已被认领的从题库移除。
 // 每轮总数受 limits.perRun 与 limits.perDay 余量封顶。
-// 输出 { budget, handoffs, launched, dropped, recheck, idle }：idle 逐池说明余位原因。有失败时退出码 1。
+// 输出 { budget, handoffs, launched, dropped, recheck, idle }：idle 逐池说明余位原因。有失败时退出码 1，巡检续查未完时退出码 3（未执行任何派发）。
 
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +23,7 @@ import { ledgerSummary, readLedger, run } from "./issue-source.mjs";
 import { dispatchTier, labelPolicy } from "./dispatch-labels.mjs";
 import { applyPatch, readPool, removeIds, stockOf } from "./candidate-pool.mjs";
 import { launchConfigFor, launchOne } from "./dispatch-launch.mjs";
+import { readRound } from "../../t3-patrol/scripts/patrol-refill.mjs";
 import { configDir, loadEnvironments, PATROL_MODEL } from "../../t3-patrol/scripts/patrol-config.mjs";
 import { handoffKey, latestHandoffOwners, uncheckedOwner, loadState, putHandoff, saveState } from "../../t3-patrol/scripts/patrol-state.mjs";
 import { call, connect, hasSession, NO_SESSION } from "../../t3-patrol/scripts/t3-mcp.mjs";
@@ -246,6 +247,54 @@ export function queuePlan({ capacity, config, environments, pool, ledger, order 
   return { budget: Math.min(config.limits.perRun, dayLeft), handoffPlan, picks, dropped, recheck, slots: [...slots.values()] };
 }
 
+// 在任何认领、交接和建线之前核对预计余位。只拦本轮开局列出的待核项。
+export function refillCheck({ round, plan, capacity, pool, config, environments, removals = [], ledger = [], now = Date.now() }) {
+  const start = Date.parse(round.generatedAt);
+  const duration = capacity.config?.schedule?.everyMinutes * 60000;
+  if (!Number.isFinite(start) || !Number.isFinite(duration) || duration <= 0 ||
+      !(Date.parse(capacity.generatedAt) >= start)) throw new Error("续查缺少有效轮次或容量早于开局，请刷新容量");
+  const cutoff = start + duration - Math.min(300000, duration / 5);
+  const slots = new Map(plan.slots.map(s => [`${s.environmentId}/${s.pool}`, s]));
+  const remaining = [];
+  const reviewed = [];
+  const summary = ledgerSummary(ledger, { now });
+  const claimed = [...summary.active, ...summary.pending];
+  const budgetLeft = plan.budget - plan.picks.length;
+  for (const old of round.checkpoints) {
+    if (budgetLeft <= 0) break;
+    const repo = config.repos.find(r => r.repo === old.repo);
+    const current = pool.repos[old.repo]?.find(e => e.id === old.id);
+    const matches = x => x.repo === old.repo && x.id === old.id;
+    if (!repo || claimed.some(matches) || plan.dropped.some(matches) ||
+        plan.picks.some(p => p.repo === old.repo && launchOf(p).ids.includes(old.id))) continue;
+    const hasRoom = alias => {
+      if (repo.devices?.length && !repo.devices.includes(alias)) return false;
+      const slot = slotFor(capacity, slots, environments[alias]?.environmentId, old.repo)?.slot;
+      return slot && slot.free > slot.used;
+    };
+    // 当前适配设备决定能否出队。若仅因收窄范围失去全部余位，仍要核实排除依据。
+    const available = (current?.devices ?? old.devices).filter(hasRoom);
+    const devices = available.length ? available : old.devices.filter(hasRoom);
+    if (!devices.length) continue;
+    const recheck = plan.recheck.find(matches);
+    const receipt = current ?? removals.find(matches);
+    const checked = Date.parse(receipt?.checkedAt);
+    const previous = new Set(old.evidenceRefs.map(ref => ref.trim()));
+    const evidence = (receipt?.evidenceRefs ?? []).filter(ref => typeof ref === "string" && ref.trim() && !previous.has(ref.trim()));
+    const reason = recheck?.reason ?? (current?.state === "ready" && available.length ? "未入选出队计划，核库存时效和设备" :
+      !receipt?.reason?.trim() ? "缺移除回执" :
+      !(checked >= start && checked <= now && checked > Date.parse(old.checkedAt)) ? "缺本轮有效核验时间" :
+      !evidence.length ? "缺新增证据" : null);
+    if (!reason) {
+      reviewed.push({ repo: old.repo, ref: old.ref, state: current?.state ?? "removed", reason: receipt.reason, evidence, nextCheck: current?.nextCheck ?? "已移出" });
+      continue;
+    }
+    remaining.push({ repo: old.repo, id: old.id, ref: old.ref, devices, reason, nextCheck: current?.nextCheck ?? old.nextCheck });
+  }
+  const status = !remaining.length ? "complete" : now >= cutoff ? "cutoff" : "retry";
+  return { generatedAt: round.generatedAt, at: new Date(now).toISOString(), cutoff: new Date(cutoff).toISOString(), status, reviewed, remaining };
+}
+
 export function idleOf(plan) {
   return plan.slots.filter((s) => s.free > s.used).map((s) => ({
     device: s.alias, pool: s.pool, free: s.free - s.used,
@@ -321,7 +370,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
   try {
     const file = opt("capacity");
     if (!file) {
-      console.error("用法：node dispatch-queue.mjs --capacity <快照> [--order <优先清单>] [--patrol | --user] [--dry-run]");
+      console.error("用法：node dispatch-queue.mjs --capacity <快照> [--order <优先清单>] [--patrol --dir <本轮目录> | --user] [--dry-run]");
       process.exit(2);
     }
     const { config, errors } = loadConfig();
@@ -330,9 +379,12 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
     const patrol = args.includes("--patrol");
     if (patrol && user) throw new Error("--patrol 与 --user 互斥");
     if (args.includes("--model-tier")) throw new Error("--model-tier 已移除：巡检出队请用 --patrol");
+    const dir = opt("dir");
+    const round = patrol ? readRound(dir) : null;
+    if (round?.error || round?.disabled) throw new Error(round.error || round.disabled);
     const gate = user ? null : config.mode === "off" ? "mode 为 off" : !config.repos.length ? "repos 为空" : existsSync(join(configDir(), "PAUSE")) ? "PAUSE 存在" : null;
     if (gate) {
-      console.log(JSON.stringify({ skipped: gate }));
+      console.log(JSON.stringify({ skipped: gate, ...(round ? { refillCheck: { generatedAt: round.generatedAt, at: new Date().toISOString() } } : {}) }));
       process.exit(0);
     }
     const dryRun = args.includes("--dry-run") || (!user && config.mode === "dry-run");
@@ -350,8 +402,20 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
     };
     if (args.includes("--order") && (!opt("order") || opt("order").startsWith("--"))) throw new Error("--order 缺少文件路径");
     const order = args.includes("--order") ? JSON.parse(readFileSync(opt("order"), "utf8").replace(/^\uFEFF/, "")) : [];
-    const plan = queuePlan({ capacity, config, order, environments, pool: readPool().state, ledger: readLedger(), handoffs: state.pendingHandoffs, managedThreads: state.managedThreads, check });
+    const pool = readPool().state;
+    const ledger = readLedger();
+    const plan = queuePlan({ capacity, config, order, environments, pool, ledger, handoffs: state.pendingHandoffs, managedThreads: state.managedThreads, check });
     const out = { budget: plan.budget, dryRun, modelSelection, handoffs: [], launched: [], dropped: plan.dropped, recheck: plan.recheck };
+    if (round) {
+      const file = join(dir, "refill-removals.json");
+      const removals = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
+      out.refillCheck = refillCheck({ round, plan, capacity, pool, config, environments, removals, ledger });
+      if (out.refillCheck.status === "retry") {
+        writeFileSync(join(dir, "refill-retry.json"), JSON.stringify({ generatedAt: round.generatedAt, at: Date.now() }));
+        writeFileSync(1, JSON.stringify({ refillCheck: out.refillCheck, action: "尚未出队。按 remaining 补查并写回题库，刷新容量后重试。" }, null, 1) + "\n");
+        process.exit(3);
+      }
+    }
     for (const x of plan.handoffPlan) out.handoffs.push({ source: x.handoff.sourceLink, target: x.target, ...(x.blocked ? { blocked: x.blocked } : {}) });
     const launches = plan.picks;
     if (order.length) out.prioritized = launches.filter(p => p.priorityReason).map(p => ({

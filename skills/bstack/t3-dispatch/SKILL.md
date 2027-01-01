@@ -11,7 +11,7 @@ description: 补货题库，按 Bug 优先和环境能力安排实现线程。�
 ## 1. 前提
 - `node $S/dispatch-config.mjs`：errors 停交用户；warnings 入报告；repos 空经 bstack-setup 配 [setup.md](references/setup.md)。
 - 巡检由脚本判 mode(off/dry-run/auto) 与 `~/.config/bstack/PAUSE`；当面派活加 `--user` 按指定设备与数量执行。
-- 定时巡检由巡检线程核准各环境容量后，用自身会话直接执行 `dispatch-queue.mjs --capacity <文件> --patrol [--order <本轮文件>]`。
+- 定时巡检由巡检线程核准各环境容量后，用自身会话直接执行 `dispatch-queue.mjs --capacity <文件> --patrol --dir <本轮目录> [--order <本轮文件>]`。
 
 ### 派活模型
 巡检 `--patrol` 用固定模型；独立调用优先用户/项目指定，缺省用配置 model；未指定且额度失败按 [failures.md](../t3-orchestrator/references/failures.md) 换路。
@@ -28,6 +28,7 @@ description: 补货题库，按 Bug 优先和环境能力安排实现线程。�
 刷新 `$T-cap.json` 后 `node $S/dispatch-queue.mjs --capacity $T-cap.json [--user] > $T-queue.json`；点名问题写计划跑 `node $S/dispatch-launch.mjs --plan <文件>`。
 
 ### 出队结果
+- 巡检退出码 3 表示尚未派发，按[续查检查](../t3-patrol/references/round.md#续查检查)补查后重试。
 - `handoffs[].blocked`：「等你授权」不建线不占池→「需要你决定」；「同需求同目标已有前序」「待前序」「待核前序交付」按[目标端前序](../t3-patrol/references/handoff.md#目标端前序)留队复核；余列目标设备/池（不可达列环境）与原因。
 - `launched[]`：pending 保认领/台账算成功（下轮巡检核）；duplicate 已移库附 link；error 核验/查重失败未认领、主问题认领失败=已认领、明确/run 失败已归还留库、响应丢失保认领与 clientRequestId 暂不出队交补货 ledgerStale 对账。恢复：巡检走 [recovery.md#重试](../t3-patrol/references/recovery.md#重试)，独立走「派活模型」；已建线原线续跑，恢复后重认领归还项并 record。
 - dropped 已移库、recheck 改待核；idle 逐池转述余位与 reason。交接/派出须有 link+回读态或 error+归还；额度失败补救一次或记证据。
