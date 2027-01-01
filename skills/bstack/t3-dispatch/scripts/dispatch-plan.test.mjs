@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { briefName, buildPlan, rankOf, repoBriefOf, skipReasonOf } from "./dispatch-plan.mjs";
+import { briefName, buildPlan, rankOf, repoBriefOf, searchDupes, skipReasonOf } from "./dispatch-plan.mjs";
 import { refillStatus, validateCandidate } from "./candidate-pool.mjs";
 import { capacityErrors, validatePlan, launchConfigFor } from "./dispatch-launch.mjs";
 
@@ -118,7 +118,7 @@ test("跨设备备货时一题只覆盖首个有空位的设备", () => {
   assert.deepEqual(brief.deviceGaps, [{ device: "pc", pool: "heavy", free: 1, stock: 0, need: 1 }]);
 });
 
-test("阻塞或待核的旧条目过期或来源更新才带 pooled 回到研判；池里有、列表没了的进 poolMissing", () => {
+test("旧条目过期或来源更新时带 pooled 回到研判；池里有、列表没了的进 poolMissing", () => {
   const old = cand("INT-1", "播放失败");
   const updated = cand("INT-2", "保存失败", { updatedAt: "2026-11-01T12:00:00Z" });
   const stale = cand("INT-3", "下载失败");
@@ -141,6 +141,73 @@ test("阻塞或待核的旧条目过期或来源更新才带 pooled 回到研判
   assert.deepEqual(r.poolMissing, [{ id: gone.id, ref: "INT-9" }]);
 });
 
+test("待核随每轮续查，保留表外断点和新题名额，排除暂缓项", () => {
+  const recent = cand("INT-10", "体验");
+  const old = cand("INT-11", "体验");
+  const deferred = cand("INT-12", "体验", { labels: ["bstack:defer"] });
+  const bugs = Array.from({ length: 8 }, (_, i) => cand("INT-" + i, "播放崩溃"));
+  const pending = { state: "pending", deferredBy: "evidence", nextCheck: "环境恢复后补查重" };
+  const plan = buildPlan({ capacity: { environments: [env("e-pc")] }, config, environments, ledger: [], now: NOW,
+    candidatePool: { [MUS]: [saved(recent, pending), saved(old, { ...pending, checkedAt: "2026-10-29" }), saved(deferred, pending)] },
+    listOf: () => ({ candidates: [...bugs, recent, old, deferred], skipped: [] }) });
+  const r = plan.repos[0];
+  assert.deepEqual(plan.refill[0].resume.map(x => x.ref), [old.ref, recent.ref]);
+  assert.equal(plan.refill[0].resume[0].nextCheck, pending.nextCheck);
+  assert.deepEqual(r.shortlist.filter(c => c.pooled).map(c => c.ref), [recent.ref, old.ref]);
+  assert.equal(r.more, 2);
+  assert.equal(plan.refill[0].stock, 0);
+});
+
+test("待核按档位再按等待时间续查，跨环境预查有界，未结命中标明复核", async () => {
+  const candidates = Array.from({ length: 60 }, (_, i) => cand("INT-" + i, "体验"));
+  const capacity = { environments: [env("e-pc"), env("e-mini")] };
+  const plan = buildPlan({ capacity, config: { ...config, repos: [{ repo: MUS }] }, environments, ledger: [], now: NOW,
+    candidatePool: { [MUS]: candidates.map((c, i) => saved(c, { state: "pending", deferredBy: "evidence",
+      bug: i === 59, checkedAt: new Date(NOW - (60 - i) * 1000).toISOString() })) },
+    listOf: () => ({ candidates, skipped: [] }) });
+  const resume = plan.refill[0].resume;
+  assert.equal(resume.length, 60);
+  assert.deepEqual(resume.slice(0, 2).map(x => x.ref), ["INT-59", "INT-0"]);
+  let searches = 0;
+  await searchDupes(plan, capacity, async (name, args) => {
+    if (name === "t3_thread_read") return { thread: { threadId: args.threadId, settled: false, archived: false } };
+    searches++;
+    return { matches: [{ threadId: "live", title: "INT-59 实施", source: "title" }] };
+  });
+  assert.ok(searches > 0 && searches <= 10);
+  assert.equal(resume[0].duplicateReview, true);
+  assert.equal(plan.repos[0].shortlist.filter(c => c.duplicateCheckDeferred).length, 55);
+});
+
+test("预查优先覆盖有缺口的设备，待核断点和切片都提示来源变化", async () => {
+  const candidates = Array.from({ length: 7 }, (_, i) => cand("INT-" + i, "体验"));
+  const capacity = { environments: [env("e-pc"), env("e-mini", [0, 1])] };
+  const plan = buildPlan({ capacity, config: { ...config, repos: [{ repo: MUS }] }, environments, ledger: [], now: NOW,
+    candidatePool: { [MUS]: candidates.map((c, i) => saved(c, { state: "pending", deferredBy: "evidence",
+      devices: [i < 5 ? "mini" : "pc"], issueUpdatedAt: i === 6 ? "2026-10-31" : c.updatedAt })) },
+    listOf: () => ({ candidates, skipped: [] }) });
+  const searched = new Set();
+  await searchDupes(plan, capacity, async (_, args) => {
+    searched.add(args.query);
+    return { matches: [] };
+  });
+  assert.deepEqual(searched, new Set(["INT-0", "INT-1", "INT-2", "INT-5", "INT-6"]));
+  assert.deepEqual(plan.refill[0].resume.filter(x => x.sourceChanged).map(x => x.ref), ["INT-6"]);
+  assert.deepEqual(plan.repos[0].shortlist.filter(x => x.pooled.sourceChanged).map(x => x.ref), ["INT-6"]);
+});
+
+test("待核排在榜首也不占普通候选名额，保留跨档排序", () => {
+  const pending = cand("INT-10", "播放崩溃");
+  const others = Array.from({ length: 7 }, (_, i) => cand("INT-" + i, "体验"));
+  const plan = buildPlan({ capacity: { environments: [env("e-pc")] }, config, environments, ledger: [], now: NOW,
+    candidatePool: { [MUS]: [saved(pending, { state: "pending", deferredBy: "evidence" })] },
+    listOf: () => ({ candidates: [...others, pending], skipped: [] }) });
+  const r = plan.repos[0];
+  assert.equal(r.shortlist[0].ref, pending.ref);
+  assert.equal(r.shortlist.filter(c => !c.pooled).length, 6);
+  assert.equal(r.more, 1);
+});
+
 test("没有待办的缺货仓库给出 skip，跳过补货；台账线程已结束或认领未记线程则要对账", () => {
   const parked = cand("INT-4", "同步失败");
   const deferred = cand("INT-5", "体验", { labels: ["bstack:defer"] });
@@ -149,7 +216,7 @@ test("没有待办的缺货仓库给出 skip，跳过补货；台账线程已结
     listOf: () => ({ candidates: [parked, deferred], skipped: [{ ref: "x" }] }) }).repos[0];
   const at = new Date(NOW).toISOString();
   const idle = plan([]);
-  assert.equal(skipReasonOf(idle), "无待研判内容：题库阻塞/待核且来源未更新 1，暂缓 1，来源跳过 1");
+  assert.equal(skipReasonOf(idle), "无待研判内容：题库阻塞且来源未更新 1，暂缓 1，来源跳过 1");
   const empty = buildPlan({ capacity: { environments: [env("e-pc")] }, config: { ...config, repos: [{ repo: MUS }] }, environments, ledger: [], now: NOW, listOf: () => ({ candidates: [], skipped: [] }) }).repos[0];
   assert.equal(skipReasonOf(empty), "无待研判内容：来源无可派问题");
 

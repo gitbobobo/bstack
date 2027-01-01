@@ -5,9 +5,9 @@
 // 快照可以是完整快照或 --capacity-only（都带 environments[].projects/capacity/openThreads）。
 // 输出 { refill: [refillStatus…], repos: [{ repo, deficit, devices, shortlist, excluded, parked, poolMissing, ledgerStale, more, skip? }], briefs, warnings }：
 //   refill      各仓库目标库存（stock.multiplier × 可派设备所属池名额）、未过期 ready 库存与缺口
-//   shortlist   有可用设备的仓库待研判候选（已在库存里的不再列），粗排后取前 max(5, 缺口×2) 条；pooled 是池里已有的过期/阻塞/待核旧结论
+//   shortlist   有可用设备的仓库待研判候选（已在库存里的不再列），粗排后取前 max(5, 缺口×2) 条，另保留全部待核断点；pooled 是池里已有的过期/阻塞/待核旧结论
 //   excluded    台账在派、暂缓标签或回读确认未结线程命中（范围待主代理复核）的项
-//   parked      池里 stock.recheckHours 内的阻塞/待核结论且来源没更新过：不重复研判，到期或来源更新后回到 shortlist
+//   parked      池里 stock.recheckHours 内的依赖阻塞结论且来源没更新过：不重复研判，到期或来源更新后回到 shortlist
 //   poolMissing 池里有、准入列表已没有的条目：主代理核实后移除
 //   ledgerStale 台账在派、但线程已不在可达环境的未结列表里（或认领未记线程）：主代理对账
 //   skip        以上都没有待办时的原因：不写切片、跳过补货
@@ -61,7 +61,7 @@ export function buildPlan({ capacity, config, environments, ledger, listOf, cand
   const listedEnvs = new Set(envs.filter((e) => !e.error && Array.isArray(e.openThreads)).map((e) => e.environmentId));
   const open = new Set(openThreads.map((t) => `${t.environmentId}/${t.id}`));
   const stock = config.stock ?? {};
-  const unchanged = (old, c) => old && old.state !== "ready" && fresh(old, now, stock.recheckHours ?? 24) && old.issueUpdatedAt && c.updatedAt
+  const unchanged = (old, c) => old?.state === "blocked" && fresh(old, now, stock.recheckHours ?? 24) && old.issueUpdatedAt && c.updatedAt
     && Date.parse(c.updatedAt) <= Date.parse(old.issueUpdatedAt);
   const refill = refillStatus({ repos: config.repos, pool: { repos: candidatePool }, envs, environments, activeIds, multiplier: stock.multiplier, maxAgeHours: stock.maxAgeHours, now });
   const repos = [];
@@ -79,10 +79,10 @@ export function buildPlan({ capacity, config, environments, ledger, listOf, cand
     const cands = [];
     for (const c of listed.candidates) {
       const old = saved.get(c.id);
+      const sourceChanged = !old?.issueUpdatedAt || Date.parse(c.updatedAt) !== Date.parse(old.issueUpdatedAt);
       if (inStock.has(c.id)) {
         if (activeIds.has(c.id) || labelPolicy(c.labels).deferred) continue;
         const priority = labelPolicy(c.labels).priority;
-        const sourceChanged = !old.issueUpdatedAt || Date.parse(c.updatedAt) !== Date.parse(old.issueUpdatedAt);
         if (sourceChanged || old.bug == null || priority !== (old.priority ?? false)) {
           (r.rankReviews ??= []).push({ id: c.id, ref: c.ref, updatedAt: c.updatedAt, sourceChanged, title: c.title, labels: c.labels, priority, bug: old.bug ?? bugOf(c) });
         }
@@ -98,14 +98,20 @@ export function buildPlan({ capacity, config, environments, ledger, listOf, cand
       else if (labelPolicy(c.labels).deferred) r.excluded.push({ ref: c.ref, title: c.title, reason: "bstack:defer 暂缓自动派活" });
       else if (unchanged(old, c)) r.parked.push({ ref: c.ref, state: old.state, checkedAt: old.checkedAt });
       else cands.push({ ...c, ...rankOf(c), bug: old?.bug ?? bugOf(c), priority: labelPolicy(c.labels).priority, ...(thread ? { threadMatch: thread } : {}),
-        ...(old ? { pooled: { state: old.state, checkedAt: old.checkedAt, reason: old.reason, nextCheck: old.nextCheck } } : {}) });
+        ...(old ? { pooled: { state: old.state, sourceChanged, devices: old.devices, checkedAt: old.checkedAt, reason: old.reason, nextCheck: old.nextCheck } } : {}) });
     }
     cands.sort((a, b) => dispatchTier(a) - dispatchTier(b) || a.needsInfo - b.needsInfo || a.rank - b.rank || String(b.updatedAt).localeCompare(String(a.updatedAt)));
     // 即使开局满载，收尾后也可能释放空位。关键词只排序，不排除未知项。
     const n = Math.max(5, Math.max(s.deficit, ...s.deviceGaps.map((g) => g.need)) * 2);
-    r.shortlist = cands.slice(0, n).map(({ id, ref, title, labels, excerpt, category, rank, needsInfo, priority, bug, attempts, updatedAt, threadMatch, pooled }) =>
+    // 待核是未完成的调查。环境恢复等变化不会更新问题时间，旧断点也不能被新题挤出。
+    const resume = cands.filter(c => c.pooled?.state === "pending")
+      .sort((a, b) => dispatchTier(a) - dispatchTier(b) || Date.parse(a.pooled.checkedAt) - Date.parse(b.pooled.checkedAt));
+    if (resume.length) s.resume = resume.map(({ id, ref, bug, priority, pooled: { devices, checkedAt, nextCheck, sourceChanged } }) =>
+      ({ id, ref, bug, priority, devices, checkedAt, nextCheck, sourceChanged }));
+    let remaining = n;
+    r.shortlist = cands.filter(c => c.pooled?.state === "pending" || remaining-- > 0).map(({ id, ref, title, labels, excerpt, category, rank, needsInfo, priority, bug, attempts, updatedAt, threadMatch, pooled }) =>
       ({ id, ref, title, labels, excerpt, category, rank, needsInfo, priority, bug, updatedAt, ...(threadMatch ? { threadMatch } : {}), ...(attempts ? { attempts } : {}), ...(pooled ? { pooled } : {}) }));
-    r.more = Math.max(0, cands.length - n);
+    r.more = cands.length - r.shortlist.length;
     r.sourceSkipped = listed.skipped.length;
     r.labelConflicts = listed.skipped.filter((x) => x.conflict);
     repos.push(r);
@@ -117,7 +123,7 @@ export function buildPlan({ capacity, config, environments, ledger, listOf, cand
 export function skipReasonOf(r) {
   if (r.rankReviews?.length || r.shortlist.length || r.deviceReviews?.length || r.poolMissing?.length || r.ledgerStale?.length || r.excluded.some((e) => e.duplicateReview)) return null;
   const count = (re) => r.excluded.filter((e) => re.test(e.reason)).length;
-  const parts = [["题库阻塞/待核且来源未更新", r.parked.length], ["在派", count(/台账/)], ["暂缓", count(/defer/)], ["来源跳过", r.sourceSkipped ?? 0]];
+  const parts = [["题库阻塞且来源未更新", r.parked.length], ["在派", count(/台账/)], ["暂缓", count(/defer/)], ["来源跳过", r.sourceSkipped ?? 0]];
   return `无待研判内容：${parts.filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join("，") || "来源无可派问题"}`;
 }
 
@@ -172,7 +178,16 @@ export async function searchDupes(plan, capacity, callTool = call) {
       const p = (e.projects ?? []).find((x) => x.canonicalKey?.toLowerCase() === r.repo);
       return p && !e.error ? [{ environmentId: e.environmentId, projectId: p.id }] : [];
     });
+    // 待核断点全量可见，每仓额外预查五项，优先覆盖缺口，不改变出队档位。
+    const resume = plan.refill?.find(s => s.repo === r.repo)?.resume ?? [];
+    const gaps = new Set((r.deviceGaps ?? []).map(g => g.device));
+    const coversGap = x => x.devices.some(d => gaps.has(d));
+    const prefetch = new Set([...resume].sort((a, b) => coversGap(b) - coversGap(a)).slice(0, 5).map(x => x.id));
     const hits = await pool(r.shortlist, 4, async (c) => {
+      if (c.pooled?.state === "pending" && !prefetch.has(c.id)) {
+        c.duplicateCheckDeferred = true;
+        return null;
+      }
       try { return await findOpenThread(c.ref, scopes, callTool); }
       catch (e) {
         c.duplicateCheckError = e.message;
@@ -183,7 +198,9 @@ export async function searchDupes(plan, capacity, callTool = call) {
     r.shortlist.forEach((c, i) => {
       if (hits[i]) {
         duplicates.add(c.id);
-        r.excluded.push({ ref: c.ref, title: c.title, reason: `回读确认未结线程「${hits[i].title}」，任务范围待复核`, duplicateReview: true, environmentId: hits[i].environmentId, threadId: hits[i].threadId, link: hits[i].link });
+        const checkpoint = resume.find(x => x.id === c.id);
+        if (checkpoint) checkpoint.duplicateReview = true;
+        r.excluded.push({ ref: c.ref, title: c.title, reason: `回读确认未结线程「${hits[i].title}」，任务范围待复核`, duplicateReview: true, ...(c.pooled ? { pooled: c.pooled } : {}), environmentId: hits[i].environmentId, threadId: hits[i].threadId, link: hits[i].link });
       }
     });
     r.shortlist = r.shortlist.filter((c) => !duplicates.has(c.id));

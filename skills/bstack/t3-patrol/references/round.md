@@ -12,6 +12,10 @@
 
 `: "${SELF:?}" && DIR=$(mktemp -d) && printf '%s\n' "$DIR" && node <P>/patrol-round.mjs start --self "$SELF" --dir "$DIR" > "$DIR/pack.json"`。记录标准输出中的目录路径，成功后读取 `$DIR/pack.json`（退出码 2 表示 Shell 缺 MCP 会话，按下文兼容处理；派活启用时同步将各仓已关闭仍为 `todo`/`in_progress` 的 Fast Ship 问题置 `done`，`dry-run` 只查）。若 `watch.pending` 非空，主线程直接用自身原生 `watch_pull_request`（传入 `environmentId`、`threadId`、`url`）逐条代挂并记入回报。以返回的 `dir` 为 `$DIR`，后续 review/run/finish 必传 `--dir "$DIR"`；`modelSelection` 仅用于实现、交接与恢复；warnings→「例行复核」（含「设备对照」走 [设备对照](snapshot.md#设备对照)），errors→「阻塞」，不可达或出错先核影响范围和可恢复性，留下复查条件，继续可用环境。
 
+### 开局续查
+
+派活启用时，每轮用 `dispatch.refill[].resume` 作续查清单，结合 `dispatch.free` 和当前可达环境核实断点。紧急故障、待决策项和到期 PR 门禁优先。开局最多用本轮时长的 10% 按[补货规则](../../t3-dispatch/references/refill.md#续查待核项)推进一批，优先处理恢复后可查或能填补空位的项。完成一项即写回，到时转常规研判。第 5 步从断点继续。
+
 ### Shell 缺少 MCP 会话
 
 仅用当前线程的原生 T3 工具 `t3_environment_links`、`t3_thread_list`、`t3_thread_read` 按 [快照](snapshot.md) 和 [研判](judge.md) 只读取证，遵守[权限边界](../SKILL.md#权限边界)并按环境报告异常与漏查项。没有脚本快照、容量和状态校验时不直接执行写操作或派活，列出未执行步骤及缺少的 MCP 会话。不要读取或转存其他线程的凭据。

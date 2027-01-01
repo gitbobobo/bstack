@@ -250,7 +250,7 @@ export function idleOf(plan) {
   return plan.slots.filter((s) => s.free > s.used).map((s) => ({
     device: s.alias, pool: s.pool, free: s.free - s.used,
     reason: s.unlaunchedHandoff ? "交接建线失败，见交接结果" : !s.enabled ? "无启用的派活仓库"
-      : s.unlaunched ? "有题目未建线，见派活结果" : s.budgetBlocked ? "派活预算用尽，仍有待复核题目" : "题库无适配题目",
+      : s.unlaunched ? "有题目未建线，见派活结果" : s.budgetBlocked ? "派活预算用尽，仍有待复核题目" : "当前 ready 库存无适配题目",
   }));
 }
 

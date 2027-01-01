@@ -7,6 +7,16 @@
 - 权限：只读来源/源码/历史（不检出/安装/重验证）、`t3_thread_search`/`t3_thread_read` 查重、本仓台账 release/record、补标签、写本题库；认领/发消息/建线归出队。
 - 先读仓 AGENTS.md。按证据缺口定向调查，优先查会影响本轮出队的事实。余时不足记 pending/evidence 和最小 nextCheck，继续处理其他可派任务。
 
+## 续查待核项
+
+`pending/evidence` 是未做完的调查，每轮进入清单。按编号从 shortlist 或 excluded 取回旧结论，对照当前空位和设备能力。同档先查等待最久的适配项，遇到共同缺口一次查齐同类项。
+
+- 先按下文重判 sourceChanged 项，再核恢复条件。当前快照或回执证实条件仍未满足且无替代路径，归入「等待条件」并计作本轮排除依据，将证据和唤醒条件写回 reason、nextCheck，刷新 checkedAt 后跳到下一项。仅凭上轮理由不能排除。
+- `duplicateReview` 先核 excluded 中的执行范围。标有 `duplicateCheckDeferred` 的候选尚未预查，实际续查时按[查重规则](duplicates.md)补查后才可转 ready。
+- 环境恢复就补齐原先漏查的环境和在途 PR。验证路径存疑时读测试入口、夹具和断言，核实能否独立离线验证。同文件任务核范围后合并同一故障或安排先后。
+- 实际执行 nextCheck，按下文对账、准入和写库。能派就本轮入库参与出队，确有前置依赖转 blocked，已解或重复则带依据移出。仍待核要写本次查得的事实与剩余最小查询。原查询失败就换证据来源或记录具体恢复条件，未做核验保留原 checkedAt。
+- 一项受阻继续下一项，直到填足空位、候选查尽或到达出队预留时间。余位只说明 ready 库存的派发结果，回报时逐项交代仍可能填补余位的断点。
+
 ## 1. 对账
 1. 台账：`ledger.active` 逐条在 environmentId 上 `t3_thread_read(limit:1)`：无/settled/archived→release（仅进行中且无 PR 改回状态），在开不动；已认领未 record 按编号 `t3_thread_search`，有同切片线补 record，无则 release。
 2. 标签按 [labels.md#标签目录](labels.md#标签目录) 检补（dry-run 只查）；poolMissing 核状态/PR/认领/配置，已解/重复/不适移库（源不可达记阻塞）；excluded 命中按 [duplicates.md](duplicates.md) 核范围，仅上下文放回。

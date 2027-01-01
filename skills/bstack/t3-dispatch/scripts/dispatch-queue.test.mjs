@@ -104,7 +104,7 @@ test("余位区分无启用仓库、不适配、预算，预算外不查来源",
   assert.deepEqual(reasons(plan({ capacity, config: cfg, pool, check: (e) => (checked.push(e.id), { ok: true }) })),
     { heavy: "派活预算用尽，仍有待复核题目", general: "无启用的派活仓库" });
   assert.deepEqual(checked, ["1"]);
-  assert.equal(reasons(plan({ capacity, config: cfg, pool: { repos: { [MUS]: [entry("3", { devices: ["mini"] })] } } })).heavy, "题库无适配题目");
+  assert.equal(reasons(plan({ capacity, config: cfg, pool: { repos: { [MUS]: [entry("3", { devices: ["mini"] })] } } })).heavy, "当前 ready 库存无适配题目");
   assert.equal(reasons(plan({ capacity, config: cfg, pool, handoffs: [{ canonicalKey: MUS, targetEnvironmentId: "e-pc" }] })).heavy, "派活预算用尽，仍有待复核题目");
 });
 

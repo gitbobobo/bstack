@@ -521,7 +521,7 @@ async function dispatchStatus(snap, dir) {
     const skipOf = new Map(plan.repos.filter((r) => r.skip).map((r) => [r.repo, r.skip]));
     return {
       enabled: true, mode: config.mode, free, ...(warnings.length ? { warnings } : {}),
-      refill: plan.refill.map((r) => ({ repo: r.repo, stock: r.stock, target: r.target, deficit: r.deficit, deviceGaps: r.deviceGaps, ...(plan.briefs?.[r.repo] ? { brief: plan.briefs[r.repo] } : {}), ...(skipOf.has(r.repo) ? { skip: skipOf.get(r.repo) } : {}), ...(r.unknownDevices ? { unknownDevices: r.unknownDevices } : {}) })),
+      refill: plan.refill.map((r) => ({ repo: r.repo, stock: r.stock, target: r.target, deficit: r.deficit, deviceGaps: r.deviceGaps, ...(r.resume ? { resume: r.resume } : {}), ...(plan.briefs?.[r.repo] ? { brief: plan.briefs[r.repo] } : {}), ...(skipOf.has(r.repo) ? { skip: skipOf.get(r.repo) } : {}), ...(r.unknownDevices ? { unknownDevices: r.unknownDevices } : {}) })),
       ...(plan.warnings ? { refillWarnings: plan.warnings } : {}),
     };
   } catch (e) {
